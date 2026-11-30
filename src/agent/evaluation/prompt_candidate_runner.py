@@ -40,8 +40,8 @@ class EvaluationBudgetExceeded(RuntimeError):
 class ExecutionBudget(UsageRecorder):
     raise_error = True
 
-    def __init__(self, remaining_run_tokens=200000):
-        super().__init__()
+    def __init__(self, remaining_run_tokens=200000, *, prices=None):
+        super().__init__(prices=prices)
         self.remaining_run_tokens = remaining_run_tokens
 
     def on_chat_model_start(self, serialized, messages, *, run_id, **kwargs):
@@ -303,10 +303,10 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
             "assertions": assertions, "durationMs": (time.perf_counter() - started) * 1000,
             "result": {"rolesExecuted": sorted(trace.roles), "toolCalls": trace.tools, "requestedTools": trace.requested,
                        "output": text[:8000], "businessEvents": business.events,
-                       "skillsRead": sorted(trace.skill_reads), "interrupted": interrupted, "usage": usage.result()}}
+                       "skillsRead": sorted(trace.skill_reads), "interrupted": interrupted, "usage": usage.result(scope='agent-only')}}
 
 
-async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current"):
+async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None):
     assert_isolated_environment(environment)
     if provenance == "real-provider":
         from langchain_openai import ChatOpenAI
@@ -316,7 +316,7 @@ async def run_prompt_candidate(bundle, suite, model, *, environment, provenance=
     async with asyncio.timeout(1800):
         for scenario in suite.scenarios:
             for repetition in range(1, scenario.repetitions + 1):
-                budget = ExecutionBudget(200000 - output_tokens)
+                budget = ExecutionBudget(200000 - output_tokens, prices=prices)
                 started = time.perf_counter()
                 try:
                     async with asyncio.timeout(scenario.timeoutSeconds):
@@ -326,7 +326,7 @@ async def run_prompt_candidate(bundle, suite, model, *, environment, provenance=
                 except Exception as exc:
                     case = {"status": "TIMED_OUT" if isinstance(exc, TimeoutError) else "FAILED" if isinstance(exc, EvaluationBudgetExceeded) else "DEPENDENCY_ERROR",
                             "durationMs": (time.perf_counter() - started) * 1000,
-                            "assertions": [], "result": {"usage": budget.result(), "errorType": type(exc).__name__, "reason": "budget_exceeded" if isinstance(exc, EvaluationBudgetExceeded) else "timeout" if isinstance(exc, TimeoutError) else "dependency_failure"}}
+                            "assertions": [], "result": {"usage": budget.result(scope='agent-only'), "errorType": type(exc).__name__, "reason": "budget_exceeded" if isinstance(exc, EvaluationBudgetExceeded) else "timeout" if isinstance(exc, TimeoutError) else "dependency_failure"}}
                 case.update(scenarioId=scenario.id, repetition=repetition, input={"fixture": scenario.fixture})
                 cases.append(case)
                 usage = case.get("result", {}).get("usage") or {}

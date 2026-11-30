@@ -32,13 +32,16 @@ class PromptReleaseService(PromptRepository):
         from agent.policies.procurement import POLICY_VERSION
         _, fixtures = load_default_inputs()
         deployment = deployment_fingerprint()
+        from agent.prompt_releases.usage import price_configuration,UsageRecorder
+        prices=price_configuration()
         common = dict(suiteId=suite.suiteId, suiteVersion=1, suiteFingerprint=published.contentFingerprint,
             fixtureVersion=suite.fixtureVersion, fixtureFingerprint=digest(fixtures),
             policyVersion=POLICY_VERSION, policyFingerprint=digest(POLICY_VERSION),
             codeRevision=deployment, skillFingerprint=deployment, runnerVersion="prompt-runner-v1",
             modelId=model_config()["model"], providerId="deepseek", modelConfigFingerprint=digest(model_config()),
             environment="isolated-test", executionMode="prompt-candidate", deploymentFingerprint=deployment,
-            startedAt=now(), repetitionCount=3)
+            startedAt=now(), repetitionCount=3,accountingVersion='invocation-v2',accountingScope='agent-only',
+            priceConfiguration=prices,priceFingerprint=UsageRecorder(prices=prices).price_fingerprint)
         pair = {}
         async with self.storage.cursor(transaction=True) as cur:
             for arm, bundle in (("stable", stable), ("candidate", candidate)):

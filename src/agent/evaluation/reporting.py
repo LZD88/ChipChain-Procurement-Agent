@@ -16,6 +16,8 @@ EXPORT_VERSION = "procurement-evaluation-report-v1"
 def portable_report(report: dict[str, Any]) -> dict[str, Any]:
     """Return a JSON-safe self-describing report with an integrity fingerprint."""
     body = jsonable_encoder(deepcopy(report))
+    from agent.evaluation.analysis import report_analysis
+    body['analysis']=report_analysis(body)
     body["exportVersion"] = EXPORT_VERSION
     body["incomplete"] = body.get("status") != "COMPLETED" or bool(body.get("incomplete"))
     body["completionLabel"] = "INCOMPLETE" if body["incomplete"] else "COMPLETE"

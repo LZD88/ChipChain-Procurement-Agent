@@ -96,6 +96,24 @@ def calculate_metrics(report, *, input_cost_per_1k=None, output_cost_per_1k=None
         "status": "NOT_AVAILABLE" if not cost_available else "ESTIMATED",
     })
     terminal_failures = Counter(case.get("status") for case in cases if case.get("status") not in {"PASSED", "FAILED"})
+    from agent.prompt_releases.usage import aggregate_usage
+    samples=[case.get('usage') or (case.get('result') or {}).get('usage') for case in cases]
+    if any(isinstance(s,dict) and s.get('accountingVersion')=='invocation-v2' for s in samples):
+        accounting=aggregate_usage(samples)
+        for metric in metrics:
+            if metric['name']=='token_usage':metric['accounting']=accounting
+            if metric['name']=='estimated_model_cost':
+                metric.update(value=accounting['estimatedCost'],unit=accounting['currency'] or 'configured_currency',
+                    status='ESTIMATED' if accounting['costState']=='complete' else 'NOT_APPLICABLE' if accounting['costState']=='not-applicable' else 'PARTIAL' if accounting['knownCosts'] else 'NOT_AVAILABLE',
+                    denominator=accounting['collectedSamples'],excluded=len(cases)-accounting['collectedSamples'],accounting=accounting)
+    else:
+        for metric in metrics:
+            if metric['name']=='estimated_model_cost':metric['accounting']={'accountingVersion':'legacy','accountingScope':'legacy'}
+    judge_samples=[(c.get('result') or {}).get('advisoryReview',{}).get('usage') for c in cases if (c.get('result') or {}).get('advisoryReview')]
+    if judge_samples:
+        judge=aggregate_usage(judge_samples)
+        metrics.append({'name':'advisory_review_cost','value':judge['estimatedCost'],'unit':judge['currency'] or 'configured_currency','denominator':len(judge_samples),'excluded':0,
+                        'status':'ESTIMATED' if judge['costState']=='complete' else 'PARTIAL' if judge['knownCosts'] else 'NOT_AVAILABLE','accounting':judge,'executionMode':mode})
     return {
         "runStatus": report.get("status", "PARTIAL"),
         "incomplete": report.get("status") != "COMPLETED" or bool(terminal_failures),

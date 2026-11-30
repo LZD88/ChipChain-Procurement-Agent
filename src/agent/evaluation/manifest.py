@@ -42,6 +42,11 @@ class EvaluationRunManifest(BaseModel):
     inputPricePer1k: float | None = Field(None, ge=0, allow_inf_nan=False)
     outputPricePer1k: float | None = Field(None, ge=0, allow_inf_nan=False)
     priceCurrency: str | None = Field(None, pattern=r"^[A-Z]{3}$")
+    accountingVersion: str | None = None
+    accountingScope: str | None = None
+    priceConfiguration: dict = Field(default_factory=dict)
+    priceFingerprint: str | None = None
+    advisoryJudge: bool = False
 
     @model_validator(mode="before")
     @classmethod

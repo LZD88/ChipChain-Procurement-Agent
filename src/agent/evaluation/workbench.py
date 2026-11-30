@@ -55,7 +55,7 @@ class TaskRequest(Variant):
     suiteId: str = Field(default="agent-real", pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
     suiteVersion: int = Field(default=1, ge=1)
     executionMode: Literal["rule-contract", "workflow-safety", "experiment"] = "experiment"
-    repetitions: int = Field(default=1, ge=1, le=3)
+    repetitions: int = Field(default=1, ge=1, le=20)
     scenarioIds: list[str] | None = Field(default=None, min_length=1, max_length=40)
 
 
@@ -70,7 +70,7 @@ class CaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     runId: str = Field(min_length=1, max_length=36)
     scenarioId: str = Field(min_length=1, max_length=64)
-    repetition: int = Field(default=1, ge=1, le=3)
+    repetition: int = Field(default=1, ge=1, le=20)
     title: str = Field(min_length=1, max_length=200)
 
 
@@ -181,6 +181,7 @@ class Workbench:
         return suite
 
     async def manifest(self, suite, variant, *, mode, failure_id=None, experiment_id=None, arm=None):
+        from agent.prompt_releases.usage import price_configuration, UsageRecorder
         from agent.policies.procurement import POLICY_VERSION
         state = await self.prompts.state()
         bundle = await self.prompts.get_version(variant.promptVersion or state["stable"])
@@ -193,6 +194,7 @@ class Workbench:
             prices = {"inputPricePer1k": float(os.environ[price_key + "_INPUT_PER_1K"]),
                       "outputPricePer1k": float(os.environ[price_key + "_OUTPUT_PER_1K"]),
                       "priceCurrency": os.getenv("EVALUATION_PRICE_CURRENCY", "CNY")}
+        price_snapshot=price_configuration()
         return EvaluationRunManifest(suiteId=suite.suiteId, suiteVersion=1, suiteFingerprint=suite.content_fingerprint(),
             fixtureVersion=suite.fixtureVersion, fixtureFingerprint=digest(fixtures), policyVersion=POLICY_VERSION,
             policyFingerprint=digest(POLICY_VERSION), codeRevision=deployment, deploymentFingerprint=deployment,
@@ -201,7 +203,10 @@ class Workbench:
             modelId=configuration["model"], providerId=configuration["provider"], modelConfigFingerprint=digest(configuration),
             runnerVersion="workbench-v1", environment="isolated-test", executionMode=mode,
             repetitionCount=suite.scenarios[0].repetitions, startedAt=_now(),
-            failureCaseId=failure_id, experimentId=experiment_id, experimentArm=arm, **prices)
+            failureCaseId=failure_id, experimentId=experiment_id, experimentArm=arm,
+            accountingVersion='invocation-v2',accountingScope='agent-only',priceConfiguration=price_snapshot,
+            priceFingerprint=UsageRecorder(prices=price_snapshot).price_fingerprint,
+            **prices)
 
     async def cached_task(self, actor, operation, key, body):
         if key is None: return None

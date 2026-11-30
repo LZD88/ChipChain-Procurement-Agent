@@ -63,6 +63,7 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
                 raise asyncio.CancelledError()
         report = await run_prompt_candidate(bundle, suite, model, environment=environment,
                                             provenance="real-provider", on_case=persist,
+                                            prices=manifest.get('priceConfiguration',{}),
                                             skill_variant=manifest.get("skillVariant", "current") if experiment else "current")
         report["executionMode"] = run["execution_mode"]
         persisted = await repository.get_report(run_id)
@@ -79,7 +80,7 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
         report["metrics"] = calculate_metrics(report, input_cost_per_1k=manifest.get("inputPricePer1k"),
             output_cost_per_1k=manifest.get("outputPricePer1k"))["metrics"]
         for metric in report["metrics"]:
-            if metric["name"] == "estimated_model_cost" and manifest.get("priceCurrency"):
+            if metric["name"] == "estimated_model_cost" and manifest.get("priceCurrency") and metric.get('accounting',{}).get('accountingVersion')!='invocation-v2':
                 metric["unit"] = manifest["priceCurrency"]
         report.pop("cases", None)
         return await repository.persist_candidate(run_id, token, status="COMPLETED", report=report)

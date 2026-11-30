@@ -34,6 +34,7 @@ def _cases(report):
 
 
 def _scenario_summary(cases):
+    from agent.evaluation.analysis import wilson
     statuses = Counter(case.get("status", "UNKNOWN") for case in cases)
     recommendations = Counter(
         case["result"]["recommendedPartId"] for case in cases
@@ -45,6 +46,7 @@ def _scenario_summary(cases):
         "sampleCount": count,
         "passedCount": passed,
         "passRate": passed / count if count else None,
+        'interval':wilson(passed,count),
         "statusCounts": dict(sorted(statuses.items())),
         # A single observation cannot establish repeatability.
         "hasVariation": (len(statuses) > 1 or len(recommendations) > 1) if count > 1 else None,
@@ -82,8 +84,16 @@ def compare_runs(baseline, candidate):
     metric_deltas = []
     for name in sorted(set(before_metrics) & set(after_metrics)):
         before_value, after_value = before_metrics[name].get("value"), after_metrics[name].get("value")
-        delta = after_value - before_value if isinstance(before_value, (int, float)) and isinstance(after_value, (int, float)) else None
-        metric_deltas.append({"name": name, "before": before_value, "after": after_value, "delta": delta})
+        comparable=True;reason=None
+        if name in {'estimated_model_cost','advisory_review_cost','token_usage'}:
+            x,y=before_metrics[name].get('accounting',{}),after_metrics[name].get('accounting',{})
+            comparable=bool(x and y and x.get('accountingVersion')=='invocation-v2' and
+                x.get('accountingVersion')==y.get('accountingVersion') and x.get('accountingScopes')==y.get('accountingScopes') and
+                x.get('priceFingerprints')==y.get('priceFingerprints') and x.get('currency')==y.get('currency') and
+                x.get('costState')==y.get('costState')=='complete')
+            if not comparable:reason='用量或价格范围不完整/口径不同，不能计算节省率'
+        delta = after_value - before_value if comparable and isinstance(before_value, (int, float)) and isinstance(after_value, (int, float)) else None
+        metric_deltas.append({"name": name, "before": before_value, "after": after_value, "delta": delta,'comparable':comparable,'reason':reason})
     before_groups, after_groups = {}, {}
     for groups, cases in ((before_groups, before_cases), (after_groups, after_cases)):
         for (scenario_id, _), case in cases.items():
@@ -93,7 +103,8 @@ def compare_runs(baseline, candidate):
         "before": _scenario_summary(before_groups.get(scenario_id, [])),
         "after": _scenario_summary(after_groups.get(scenario_id, [])),
     } for scenario_id in sorted({name for name, _ in case_keys})]
-    return {"compatible": True, "scenarioDiffs": scenario_diffs,
+    from agent.evaluation.analysis import paired_analysis
+    return {"compatible": True, "scenarioDiffs": scenario_diffs,'paired':paired_analysis(baseline,candidate),
             "scenarioSummaries": scenario_summaries, "metricDeltas": metric_deltas}
 
 

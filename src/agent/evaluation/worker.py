@@ -115,6 +115,11 @@ async def execute_run(repository: EvaluationRepository, run_id: str, *, environm
         else:
             raise ValueError("unsupported execution mode")
         for case in report["cases"]:
+            if run['execution_mode'] in {'rule-contract','workflow-safety'} and run['manifest'].get('accountingVersion')=='invocation-v2':
+                from agent.prompt_releases.usage import UsageRecorder
+                case['usage']=UsageRecorder(prices=run['manifest'].get('priceConfiguration',{})).result(scope='agent-only')
+                result=case.get('result',case.get('actual'))
+                if isinstance(result,dict):result['usage']=case['usage']
             if await repository.cancellation_requested(run_id):
                 return await repository.finish_run(run_id, status="CANCELLED", result={
                     "incomplete": True, "reason": "cancelled_during_persistence", "metrics": [],
