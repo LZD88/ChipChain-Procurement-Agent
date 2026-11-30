@@ -14,6 +14,8 @@ export async function apiFetch(url, options = {}, notifyUnauthorized = true) {
             ? `智能助手服务暂时不可用，请稍后重试（${response.status}）。`
             : `请求失败（${response.status}）`)))
     const error = new Error(detail)
+    error.requestId = response.headers.get('X-Request-ID')
+    if (error.requestId) error.message += `（查询编号：${error.requestId}）`
     error.status = response.status
     error.code = typeof data.detail?.code === 'string' ? data.detail.code : null
     if (response.status === 401 && notifyUnauthorized && typeof window !== 'undefined') {

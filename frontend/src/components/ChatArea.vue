@@ -1,5 +1,6 @@
 <template>
   <div class="chat-area">
+    <div v-if="streaming" class="request-progress" role="status">{{ processingStatus }} <span>已等待 {{ waitSeconds }} 秒</span></div>
     <!-- 消息列表 -->
     <div class="message-list" ref="messageListRef" @scroll="handleScroll" @load.capture="scrollToBottom">
       <!-- 空状态 -->
@@ -48,6 +49,9 @@ import MessageItem from './MessageItem.vue'
 import { groupReplyTurns } from '../utils/toolCalls.js'
 
 const emit = defineEmits(['suggest'])
+const waitSeconds = ref(0)
+let waitingTimer
+onBeforeUnmount(() => clearInterval(waitingTimer))
 
 /**
  * 对话区域组件
@@ -80,6 +84,11 @@ const props = defineProps({
 })
 
 const displayMessages = computed(() => groupReplyTurns(props.messages, props.showToolCalls, props.streaming))
+watch(() => props.streaming, active => {
+  clearInterval(waitingTimer)
+  waitSeconds.value = 0
+  if (active) { const began = Date.now(); waitingTimer = setInterval(() => { waitSeconds.value = Math.floor((Date.now()-began)/1000) },1000) }
+}, { immediate: true })
 
 // 消息列表引用
 const messageListRef = ref(null)

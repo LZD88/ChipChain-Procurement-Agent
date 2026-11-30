@@ -69,8 +69,10 @@
         <div class="workspace-title"><span v-if="activeProject" class="workspace-project">{{ activeProject.name }}<span aria-hidden="true">/</span></span><strong :title="activeSession?.title || '新会话'">{{ activeSession?.title || '新会话' }}</strong></div>
         <button class="workspace-icon-button header-new-chat" type="button" aria-label="新建会话" title="新建会话" @click="handleNewChat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7M16 3h5v5M11 13 21 3"/></svg></button>
         <button class="evidence-button" type="button" @click="openEvidence">决策证据</button>
+        <a v-if="currentConversation.requestId" class="evidence-button" :href="`http://${locationHost}:3002/#overview?requestId=${encodeURIComponent(currentConversation.requestId)}`" target="_blank" rel="noopener">本次处理详情 ↗</a>
         <span v-if="currentConversation.promptVersion" style="font-size:12px;color:#16866d;max-width:180px;overflow-wrap:anywhere" :title="`请求 ${currentConversation.promptVersion.request_id} · 修订 ${currentConversation.promptVersion.release_revision}`">{{ interruptData ? '审批版本' : '执行版本' }}：{{ currentConversation.promptVersion.version || '直接回复' }}</span>
       </header>
+      <div v-if="currentConversation.requestSummary" class="request-usage" role="status">{{ requestUsageLabel }}</div>
       <!-- 对话区域 -->
       <ChatArea
         :key="currentConversation.key"
@@ -123,6 +125,7 @@ import {
 } from './api/history.js'
 
 defineProps({ user: { type: Object, required: true }, loggingOut: Boolean })
+const locationHost = window.location.hostname
 defineEmits(['logout'])
 
 /**
@@ -151,6 +154,14 @@ function openEvidence() {
 // 每个会话持有自己的消息、请求、审批和输入草稿。
 const conversationStore = createConversations({ streamChat, resumeChat, getMessages, onSessionsChanged: loadSessions })
 const currentConversation = conversationStore.current
+const requestUsageLabel = computed(() => {
+  const usage=currentConversation.value.requestSummary
+  if (!usage) return ''
+  if (usage.usageState==='not-applicable') return '本次未调用模型'
+  const tokens=usage.inputTokens==null?'用量未采集':`${usage.inputTokens+usage.outputTokens} Token${usage.usageState==='complete'?'':'（已知小计）'}`
+  const cost=usage.costState==='complete'?`${usage.estimatedCost.toFixed(6)} ${usage.currency}`:usage.costState==='partial'?'费用仅有部分小计':'费用未知（缺单价或用量）'
+  return `${tokens} · ${cost}`
+})
 const currentThreadId = computed(() => currentConversation.value.threadId || (currentConversation.value.messages.length ? currentConversation.value.key : null))
 const messages = computed(() => currentConversation.value.messages)
 const isStreaming = computed(() => currentConversation.value.isStreaming)

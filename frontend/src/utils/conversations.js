@@ -16,6 +16,7 @@ export function createConversations({ streamChat, resumeChat, getMessages, onSes
       isStreaming: false, isResuming: false, processingStatus: '', status: 'idle',
       unread: false, loaded: !threadId, loading: false, revision: 0, run: null,
       updatedAt: new Date().toISOString(),
+      requestId: null, requestSummary: null,
     })
     return conversations.get(key)
   }
@@ -82,7 +83,9 @@ export function createConversations({ streamChat, resumeChat, getMessages, onSes
     state.status = 'running'
     state.isStreaming = !resuming
     state.isResuming = resuming
-    state.processingStatus = resuming ? '正在继续执行采购流程…' : '正在理解采购需求…'
+    state.processingStatus = resuming ? '正在核对确认信息…' : '正在安全检查…'
+    state.requestId = null
+    state.requestSummary = null
     state.updatedAt = new Date().toISOString()
     if (!resuming) {
       state.messages.push({ id: id('user'), role: 'user', content: payload })
@@ -93,6 +96,8 @@ export function createConversations({ streamChat, resumeChat, getMessages, onSes
     const active = () => !disposed && state.run === run && conversations.has(state.key)
     const notify = () => { if (currentKey.value !== state.key) state.unread = true }
     const callbacks = {
+      onRequestId: value => { state.requestId = value },
+      onUsage: data => { state.requestSummary = data.usage },
       onPromptVersion: data => { state.promptVersion = data },
       onSession: data => bindThread(state, data.thread_id),
       onProgress: data => { state.processingStatus = data.message || '正在处理采购任务…' },

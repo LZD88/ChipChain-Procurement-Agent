@@ -180,3 +180,6 @@ body {
   background: var(--color-bg-hover);
   border-color: var(--color-text-muted);
 }
+
+.request-progress{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:12px 24px;background:#f0f8f4;color:#286853;font-size:13px;border-bottom:1px solid #dbeae1}.request-progress span{white-space:nowrap;color:#657c72;font-size:12px}
+.request-usage { padding: 6px 24px; color: #52645e; font-size: 12px; background: #f1f7f3; border-bottom: 1px solid #dce8e0; }
