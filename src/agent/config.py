@@ -27,6 +27,7 @@ MAIN_MODEL = RuntimeChatOpenAI(
 )
 # 摘要专用模型（摘要需要稳定输出，temperature 设为较低值）
 SUMMARY_MODEL = RuntimeChatOpenAI(
+    metadata={"accountingCategory":"summary"},
     runtime_profile="summary",
     model="deepseek-flash",
     temperature=0.3,

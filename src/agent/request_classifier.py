@@ -55,7 +55,8 @@ async def resolve_request_route(
         return RequestRoute("sandbox", "llm_disabled")
     try:
         async with asyncio.timeout(timeout):
-            result = await get_request_classifier(timeout).ainvoke([
+            from agent.prompt_releases.usage import tracked_model
+            result = await tracked_model(get_request_classifier(timeout), "classifier").ainvoke([
                 ("system", CLASSIFIER_PROMPT), ("human", message),
             ])
         # Only two complete labels are accepted. No coercion, substrings or

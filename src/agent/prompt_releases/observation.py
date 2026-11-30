@@ -13,6 +13,7 @@ def summarize(rows):
     completed = [r for r in rows if r["status"] in {"success", "failure"}]
     durations = [r["durationSeconds"] for r in completed if r.get("durationSeconds") is not None]
     usage = [r for r in completed if r.get("usageState") == "complete"]
+    scopes = sorted({str(r.get("accountingVersion","legacy"))+":"+str(r.get("accountingScope","legacy")) for r in usage})
     return {"sampleCount": len(rows), "completedCount": len(completed), "statusCounts": dict(counts),
             "sufficient": len(completed) >= 20,
             "successRate": counts["success"] / len(completed) if completed else None,
@@ -20,7 +21,8 @@ def summarize(rows):
             "durationSamples": len(durations), "usageSamples": len(usage), "usageExcluded": len(completed) - len(usage),
             "inputTokens": sum(r["inputTokens"] for r in usage) if usage else None,
             "outputTokens": sum(r["outputTokens"] for r in usage) if usage else None,
-            "estimatedCostUsd": sum(r["estimatedCostUsd"] for r in usage) if usage and all(r.get("estimatedCostUsd") is not None for r in usage) else None,
+            "accountingScopes": scopes, "comparableAccounting": len(scopes) == 1,
+            "estimatedCostUsd": sum(r["estimatedCostUsd"] for r in usage) if len(scopes) == 1 and usage and all(r.get("estimatedCostUsd") is not None for r in usage) else None,
             "routes": {route: summarize_route([r for r in rows if r["route"] == route]) for route in sorted({r["route"] for r in rows})}}
 
 

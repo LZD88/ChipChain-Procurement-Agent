@@ -135,6 +135,8 @@ def _build_rails(model, user_id: str, config, settings: GuardSettings, policy: I
         model = _configured_model(
             json.dumps(model_data), api_key, base_url,
         )
+    from agent.prompt_releases.usage import tracked_model
+    model = tracked_model(model, "guard")
     # 模型已按 YAML 创建，通过 LangChain 适配器注入；避免 NeMo 再创建一次。
     config.models = []
 
