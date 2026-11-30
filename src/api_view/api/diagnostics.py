@@ -1,0 +1,66 @@
+"""Owner-scoped diagnostics. Cross-user access requires an explicit capability."""
+import json
+from datetime import datetime,timezone
+from uuid import UUID
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from agent.mysql_storage import mysql_storage
+from api_view.auth import require_user
+
+router = APIRouter(prefix="/diagnostics")
+
+
+@router.get("/requests")
+async def requests(response: Response, actor: str = Depends(require_user), all_users: bool = False,
+                   route: str | None = Query(None,pattern="^(direct|lightweight|sandbox|resume|unclassified)$"),
+                   outcome: str | None = Query(None,pattern='^(success|failure|interrupted|cancelled|rejected)$'),
+                   model: str | None = Query(None,min_length=1,max_length=100),
+                   request_id: str | None = Query(None,max_length=36),
+                   minutes: int = Query(60,ge=5,le=10080),
+                   start: datetime | None = None,end: datetime | None = None,
+                   min_duration: float | None = Query(None,ge=0,le=86400),tool_error:bool=False,
+                   sort: str = Query('recent',pattern='^(recent|slowest)$'),
+                   page: int = Query(1,ge=1,le=10000), size: int = Query(20,ge=1,le=100)):
+    response.headers["Cache-Control"] = "no-store"
+    if all_users and not await mysql_storage.has_capability(actor,"diagnostics:view"):
+        raise HTTPException(403,"未开通跨用户请求诊断权限")
+    conditions, parameters = ["created_at>=UTC_TIMESTAMP(6)-INTERVAL 7 DAY"], []
+    if not all_users:
+        conditions.append("owner_user_id=%s");parameters.append(actor)
+    if route:
+        conditions.append("route=%s");parameters.append(route)
+    normalize=lambda value:value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
+    if start and end and normalize(start)>=normalize(end):raise HTTPException(422,'开始时间必须早于结束时间')
+    if start and end and (normalize(end)-normalize(start)).total_seconds()>604800:raise HTTPException(422,'最多查询 7 天范围')
+    if not start:conditions.append('created_at>=UTC_TIMESTAMP(6)-INTERVAL %s MINUTE');parameters.append(minutes)
+    for time_value,operator in ((start,'>='),(end,'<=')):
+        if time_value:
+            value=time_value.astimezone(timezone.utc).replace(tzinfo=None) if time_value.tzinfo else time_value
+            conditions.append('created_at'+operator+'%s');parameters.append(value)
+    if outcome:conditions.append('outcome=%s');parameters.append(outcome)
+    if request_id:
+        try:UUID(request_id)
+        except ValueError:raise HTTPException(422,'查询编号无效') from None
+        conditions.append('request_id=%s');parameters.append(request_id)
+    if min_duration is not None:conditions.append('duration_seconds>=%s');parameters.append(min_duration)
+    if tool_error:conditions.append("COALESCE(JSON_EXTRACT(summary_json,'$.toolErrors'),0)>0")
+    if model:
+        conditions.append("JSON_CONTAINS(JSON_EXTRACT(summary_json,'$.usage.byModel[*].model'),%s)");parameters.append(json.dumps(model))
+    where = " WHERE "+" AND ".join(conditions) if conditions else ""
+    async with mysql_storage.cursor() as cur:
+        await cur.execute("SELECT COUNT(*) AS n FROM agent_request_diagnostics"+where,tuple(parameters))
+        total = (await cur.fetchone())["n"]
+        await cur.execute("SELECT request_id AS requestId,thread_id AS threadId,route,outcome,duration_seconds AS durationSeconds,created_at AS createdAt FROM agent_request_diagnostics"+where+(' ORDER BY duration_seconds DESC,created_at DESC,request_id' if sort=='slowest' else ' ORDER BY created_at DESC,request_id')+" LIMIT %s OFFSET %s",tuple(parameters+[size,(page-1)*size]))
+        rows = list(await cur.fetchall())
+    return {"items":rows,"total":total,"page":page,"size":size,"retentionDays":7,'windowMinutes':minutes}
+
+@router.get("/requests/{request_id}")
+async def detail(request_id: str, response: Response, actor: str = Depends(require_user)):
+    response.headers["Cache-Control"]="no-store"
+    try: UUID(request_id)
+    except ValueError: raise HTTPException(404,"请求记录不存在") from None
+    admin = await mysql_storage.has_capability(actor,"diagnostics:view")
+    async with mysql_storage.cursor() as cur:
+        await cur.execute("SELECT summary_json FROM agent_request_diagnostics WHERE request_id=%s AND created_at>=UTC_TIMESTAMP(6)-INTERVAL 7 DAY"+("" if admin else " AND owner_user_id=%s"), (request_id,) if admin else (request_id,actor))
+        row = await cur.fetchone()
+    if not row: raise HTTPException(404,"请求记录不存在或已超过保留期")
+    return json.loads(row["summary_json"]) if isinstance(row["summary_json"],str) else row["summary_json"]

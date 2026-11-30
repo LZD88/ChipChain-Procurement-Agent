@@ -38,7 +38,8 @@ from agent.request_routing import route_request
 from agent.request_classifier import resolve_request_route
 from agent.runtime_config import RuntimeConfig
 from agent.prompt_releases.repository import PromptRepository, enabled as prompt_releases_enabled, ReleaseConflict
-from agent.prompt_releases.usage import UsageRecorder
+from agent.prompt_releases.usage import UsageRecorder, CURRENT_USAGE
+from agent.diagnostics import CURRENT_DIAGNOSTIC, current_stage
 
 
 # 创建路由
@@ -434,12 +435,17 @@ async def stream_chat_response(
         context["guardrail_response"] = direct_response
     config = agent_loader.create_config(thread_id, user_id=user_id)
     prompt_snapshot = (prompt_admission or {}).get("snapshot")
-    usage_recorder = UsageRecorder() if prompt_admission else None
+    usage_recorder = CURRENT_USAGE.get() or UsageRecorder()
+    diagnostic = CURRENT_DIAGNOSTIC.get()
+    config.setdefault("callbacks", []).append(usage_recorder)
+    if diagnostic:
+        diagnostic.thread_id = thread_id
+        diagnostic.route = "resume" if resume_data is not None else route_mode
+        config["callbacks"].append(diagnostic)
     if prompt_admission:
         config["metadata"] = {"promptVersion": prompt_snapshot.version if prompt_snapshot else None,
                               "promptFingerprint": prompt_snapshot.fingerprint if prompt_snapshot else None,
                               "promptReleaseRevision": prompt_admission["revision"]}
-        config["callbacks"] = [usage_recorder]
 
     from agent.platform.runtime import pin_configuration, reset_configuration, runtime_configuration
     from agent.platform.telemetry import langfuse_integration
@@ -453,6 +459,9 @@ async def stream_chat_response(
         metadata={**config["metadata"], "route": route_mode})
     if trace_handle.handler:
         config.setdefault("callbacks", []).append(trace_handle.handler)
+    if diagnostic:
+        diagnostic.link("langfuseTraceId", trace_handle.trace_id)
+        if prompt_admission: diagnostic.link("promptRequestId", prompt_admission["requestId"])
 
     collected_content = ""
     # 工具调用表：按 LLM 的 tool_call_id 关联（ToolMessage.tool_call_id 用于结果匹配）
@@ -501,6 +510,7 @@ async def stream_chat_response(
             yield create_sse_message({
                 "type": "session",
                 "thread_id": thread_id,
+                **({"request_id": diagnostic.request_id} if diagnostic else {}),
             })
 
         if route_mode != "direct" and route.reason == "uncertain":
@@ -511,11 +521,12 @@ async def stream_chat_response(
                 })
             classification_started = time.perf_counter()
             try:
-                route = await resolve_request_route(
-                    message, enabled=routing_config.request_routing_enabled,
-                    classifier_enabled=routing_config.request_router_llm_enabled,
-                    timeout=routing_config.request_router_timeout_seconds,
-                )
+                with current_stage("classification"):
+                    route = await resolve_request_route(
+                        message, enabled=routing_config.request_routing_enabled,
+                        classifier_enabled=routing_config.request_router_llm_enabled,
+                        timeout=routing_config.request_router_timeout_seconds,
+                    )
             except asyncio.CancelledError:
                 CLASSIFIER_DURATION.labels("cancelled").observe(time.perf_counter() - classification_started)
                 raise
@@ -523,6 +534,7 @@ async def stream_chat_response(
                 CLASSIFIER_DURATION.labels(route.reason).observe(time.perf_counter() - classification_started)
             route_mode = route.mode
             observation.route = route_mode
+        if diagnostic: diagnostic.route = "resume" if resume_data is not None else route_mode
         REQUEST_ROUTES.labels(route_mode, "guardrail" if route_mode == "direct" else route.reason).inc()
         if prompt_admission:
             yield create_sse_message({"type": "prompt_version", "version": prompt_snapshot.version if prompt_snapshot else None,
@@ -537,12 +549,13 @@ async def stream_chat_response(
         else:
             preparation = (prepare_agent(user_id, thread_id, endpoint, prompt_snapshot=prompt_snapshot)
                            if prompt_snapshot else prepare_agent(user_id, thread_id, endpoint))
-            async with aclosing(preparation) as preparation_stream:
-                async for progress, prepared_graph in preparation_stream:
-                    if progress is not None:
-                        yield progress
-                    else:
-                        agent_graph = prepared_graph
+            with current_stage("preparation"):
+                async with aclosing(preparation) as preparation_stream:
+                    async for progress, prepared_graph in preparation_stream:
+                        if progress is not None:
+                            yield progress
+                        else:
+                            agent_graph = prepared_graph
 
         if direct_response is None:
             yield create_sse_message({
@@ -637,13 +650,13 @@ async def stream_chat_response(
                 })
 
                 # 发送 done 事件标记流结束（前端由此知道可以展示中断 UI）
+                observation.finish("interrupted")
                 yield create_sse_message({
                     "type": "done",
                     "thread_id": thread_id,
                     "content": collected_content,
                     "interrupted": True,
                 })
-                observation.finish("interrupted")
                 return  # ← 结束本次流，等待前端 POST /resume
 
             # ---- 消息流（token / tool_call / tool_result）----
@@ -749,6 +762,11 @@ async def stream_chat_response(
 
                 # 序列化工具结果为结构化数据
                 serialized = serialize_tool_result(result_content)
+                if diagnostic:
+                    decision = re.search(r'"decisionId"\s*:\s*"(DEC-[A-Za-z0-9_-]+)"', serialized["text"])
+                    order = re.search(r'"orderId"\s*:\s*"?(\d+)', serialized["text"])
+                    if decision: diagnostic.link("decisionId",decision.group(1))
+                    if order: diagnostic.link("orderId",order.group(1))
 
                 # 用 ToolMessage 自带的 tool_call_id 精确匹配对应工具，
                 # 避免并行/嵌套工具调用时按栈顺序错配。
@@ -810,6 +828,7 @@ async def stream_chat_response(
             is_tool_result = message_type in {"tool", "ToolMessageChunk"}
 
             if content_text and not has_tool_calls and not is_tool_result:
+                if diagnostic and source == "main": diagnostic.answer()
                 collected_content += content_text
                 yield create_sse_message({
                     "type": "token",
@@ -859,12 +878,14 @@ async def stream_chat_response(
             "total_content_len": len(collected_content)
         })
 
+        yield create_sse_message({"type":"usage", "usage":usage_recorder.result(),
+                                  "request_id":diagnostic.request_id if diagnostic else None})
+        observation.finish("success")
         yield create_sse_message({
             "type": "done",
             "thread_id": thread_id,
             "content": collected_content
         })
-        observation.finish("success")
 
     except AgentIdleTimeout as e:
         # 模型可能在工具已经成功（尤其是审批后的写操作）后卡在最终总结阶段。
@@ -925,28 +946,42 @@ async def stream_chat_response(
         })
         observation.finish("failure")
     finally:
-        trace_handle.finish(observation.outcome, output=collected_content,
-                            metadata={"route": route_mode})
-        reset_configuration(runtime_token)
-        if isinstance(agent_graph, GraphLease):
-            await agent_graph.release()
-        # 客户端中途断开时异步生成器会直接关闭，也要归还活跃请求计数。
+        import anyio
         observation.finish("cancelled")
-        if prompt_admission:
-            await PromptRepository(mysql_storage).finalize(
-                prompt_admission, observation.outcome, {**usage_recorder.result(), "route": route_mode,
-                    "modelConfigRevision": model_snapshot.revision,
-                    "modelConfigFingerprint": model_snapshot.fingerprint,
-                    "langfuseTraceId": trace_handle.trace_id})
-            if observation.outcome == "failure" and message:
+        if diagnostic: diagnostic.outcome = observation.outcome
+        reset_configuration(runtime_token)
+        # Bounded auxiliary cleanup must survive the terminal SSE disconnect.
+        try:
+            with anyio.move_on_after(5, shield=True) as cleanup_scope:
                 try:
-                    from agent.evaluation.online_failures import record_online_failure
-                    await record_online_failure(mysql_storage, request_id=prompt_admission["requestId"],
-                        owner=user_id, thread_id=thread_id, question=message, route=route_mode,
-                        prompt_version=prompt_snapshot.version if prompt_snapshot else None, trace_id=trace_handle.trace_id)
-                except Exception as capture_error:
-                    import logging
-                    logging.getLogger(__name__).warning("Online failure capture unavailable: %s", type(capture_error).__name__)
+                    trace_handle.finish(observation.outcome, output=collected_content, metadata={"route": route_mode})
+                except Exception:
+                    from agent.diagnostics import DIAGNOSTIC_WRITES
+                    DIAGNOSTIC_WRITES.labels("trace_finalize_failed").inc()
+                if isinstance(agent_graph, GraphLease):
+                    await agent_graph.release()
+                if prompt_admission:
+                    await PromptRepository(mysql_storage).finalize(
+                        prompt_admission, observation.outcome, {**usage_recorder.result(), "route": route_mode,
+                            "modelConfigRevision": model_snapshot.revision,
+                            "modelConfigFingerprint": model_snapshot.fingerprint,
+                            "langfuseTraceId": trace_handle.trace_id})
+                    if observation.outcome == "failure" and message:
+                        try:
+                            from agent.evaluation.online_failures import record_online_failure
+                            await record_online_failure(mysql_storage, request_id=prompt_admission["requestId"],
+                                owner=user_id, thread_id=thread_id, question=message, route=route_mode,
+                                prompt_version=prompt_snapshot.version if prompt_snapshot else None, trace_id=trace_handle.trace_id)
+                        except Exception as capture_error:
+                            import logging
+                            logging.getLogger(__name__).warning("Online failure capture unavailable: %s", type(capture_error).__name__)
+            if cleanup_scope.cancel_called:
+                from agent.diagnostics import DIAGNOSTIC_WRITES
+                DIAGNOSTIC_WRITES.labels("finalize_timeout").inc()
+        except Exception:
+            from agent.diagnostics import DIAGNOSTIC_WRITES
+            DIAGNOSTIC_WRITES.labels("observation_finalize_failed").inc()
+
 
 
 # ============================================================
@@ -985,7 +1020,8 @@ async def chat_stream(request: ChatRequest, user_id: str = Depends(require_user)
 
     # 在创建会话、记录消息、分配沙箱和调用业务 Agent 之前检查输入。
     try:
-        direct_response = await get_input_guard().check_text(request.message, user_id=user_id)
+        with current_stage("input_check"):
+            direct_response = await get_input_guard().check_text(request.message, user_id=user_id)
     except InputSafetyError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from None
 
@@ -1028,7 +1064,8 @@ async def chat_resume(thread_id: str, request: ResumeRequest, user_id: str = Dep
     - HITL 审批: {"decisions": [{"type": "approve"}]} 或 [{"type": "reject"}]
     """
     try:
-        await get_input_guard().check_resume(request.resume, user_id=user_id)
+        with current_stage("input_check"):
+            await get_input_guard().check_resume(request.resume, user_id=user_id)
     except InputSafetyError as exc:
         raise HTTPException(exc.status_code, detail={"code": exc.code, "message": exc.message}) from None
 

@@ -36,10 +36,14 @@ async def lifespan(app: FastAPI):
     from api_view.integrations import platform_integrations
     from agent.mysql_storage import mysql_storage
     await platform_integrations.start(mysql_storage)
+    from agent.diagnostics import DiagnosticStore
+    app.state.diagnostic_store = DiagnosticStore(mysql_storage)
+    app.state.diagnostic_store.start()
     logger.info("采购助手就绪，初始化耗时 %.1f 秒", perf_counter() - started)
     try:
         yield
     finally:
+        await app.state.diagnostic_store.close()
         await platform_integrations.stop()
         await agent_loader.shutdown()
         logger.info("采购助手资源已释放")
@@ -73,6 +77,8 @@ app.add_middleware(
 
 # ============================================================
 # 注册路由
+from api_view.request_diagnostics import RequestDiagnosticsMiddleware
+app.add_middleware(RequestDiagnosticsMiddleware)
 # ============================================================
 # 对话相关接口
 app.include_router(auth.router, prefix="/api", tags=["账号"])
@@ -85,6 +91,8 @@ from api_view.api import prompt_releases
 app.include_router(prompt_releases.router, prefix="/api", tags=["提示词发布"])
 from api_view.api import integrations
 app.include_router(integrations.router, prefix="/api", tags=["配置与观测"])
+from api_view.api import diagnostics
+app.include_router(diagnostics.router, prefix="/api", tags=["请求诊断"])
 
 
 # ============================================================

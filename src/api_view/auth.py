@@ -51,6 +51,9 @@ async def require_user(request: Request) -> str:
     user = await mysql_storage.get_auth_user(token_hash(token))
     if user is None:
         raise HTTPException(401, "登录已过期，请重新登录")
+    from agent.diagnostics import CURRENT_DIAGNOSTIC
+    diagnostic = CURRENT_DIAGNOSTIC.get()
+    if diagnostic: diagnostic.owner = user["username"]
     return user["username"]
 
 

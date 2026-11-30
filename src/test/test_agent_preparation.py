@@ -16,6 +16,24 @@ from agent.backends import sandbox_manager
 
 
 class AgentPreparationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_client_close_at_done_keeps_success_even_if_tracing_fails(self):
+        from agent.diagnostics import CURRENT_DIAGNOSTIC,RequestDiagnostic
+        from agent.platform.telemetry import langfuse_integration
+        d=RequestDiagnostic();d.owner='qa';token=CURRENT_DIAGNOSTIC.set(d)
+        handle=SimpleNamespace(trace_id=None,handler=None,finish=Mock(side_effect=RuntimeError('trace offline')))
+        try:
+            with self.patches(AsyncMock()) as stack:
+                stack.enter_context(patch('api_view.agent_loader.mysql_storage',SimpleNamespace(checkpointer=InMemorySaver())))
+                chat.agent_loader.create_config.return_value={'configurable':{'thread_id':'done-disconnect'}}
+                stack.enter_context(patch.object(langfuse_integration,'begin',return_value=handle))
+                stream=chat.stream_chat_response(message='你好',thread_id='done-disconnect',user_id='qa',direct_response='你好')
+                async for message in stream:
+                    if json.loads(message[5:])['type']=='done':break
+                await stream.aclose()
+            assert d.outcome=='success'
+            handle.finish.assert_called_once()
+        finally:CURRENT_DIAGNOSTIC.reset(token)
+
     def patches(self, prepare, *, timeout=1):
         loader = SimpleNamespace(
             create_config=Mock(return_value={}),
