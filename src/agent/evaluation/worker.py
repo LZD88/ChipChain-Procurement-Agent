@@ -161,6 +161,9 @@ async def run_worker(*, once: bool | None = None):
     from agent.platform.telemetry import langfuse_integration
     runtime_configuration.load_cache()
     langfuse_integration.initialize()
+    from agent.evaluation.operations import WorkerHeartbeat
+    heartbeat = WorkerHeartbeat(storage)
+    await heartbeat.start()
     try:
         while True:
             await repository.recover_expired_leases()
@@ -168,11 +171,18 @@ async def run_worker(*, once: bool | None = None):
                 worker_id=uuid4().hex, lease_seconds=settings.lease_seconds,
             )
             if run_id:
-                await execute_run(repository, run_id, environment=os.environ)
+                heartbeat.current_run = run_id
+                await heartbeat.beat()
+                try:
+                    await execute_run(repository, run_id, environment=os.environ)
+                finally:
+                    heartbeat.current_run = None
+                    await heartbeat.beat()
             if once:
                 return
             await asyncio.sleep(settings.poll_seconds)
     finally:
+        await heartbeat.close()
         await runtime_configuration.close()
         await asyncio.to_thread(langfuse_integration.shutdown)
         await storage.close()

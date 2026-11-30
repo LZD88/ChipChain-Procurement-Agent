@@ -5,7 +5,7 @@ from __future__ import annotations
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, Header
 from fastapi.responses import JSONResponse, PlainTextResponse
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -21,7 +21,7 @@ from agent.evaluation.repository import EvaluationConflictError, EvaluationRepos
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.mysql_storage import mysql_storage
 from api_view.auth import require_same_origin_request, require_user
-from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, CaptureRequest, Variant, experiment_summary
+from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, CaptureRequest, Variant, experiment_summary, TaskKeyConflict
 from agent.evaluation.online_failures import OnlineCaptureRequest, list_online_failures, capture_online_failure
 
 
@@ -405,7 +405,9 @@ async def _workbench_access(actor, response, *, maintain=False, action="WORKBENC
 async def _workbench_action(awaitable):
     try:
         return await awaitable
-    except (ValueError, EvaluationConflictError) as exc:
+    except EvaluationConflictError as exc:
+        raise _error(409,str(exc)) from None
+    except ValueError as exc:
         raise _error(422, str(exc)) from exc
 
 
@@ -415,10 +417,17 @@ async def workbench_catalog(response: Response, actor: str = Depends(require_use
     return {**await workbench.catalog(), "canMaintain": await require_evaluation_maintain(mysql_storage, actor)}
 
 
+@router.get("/queue")
+async def evaluation_queue(response: Response, actor: str = Depends(require_user)):
+    await _workbench_access(actor,response)
+    from agent.evaluation.operations import queue_status
+    return await queue_status(mysql_storage)
+
+
 @router.post("/tasks", status_code=202)
-async def create_task(body: TaskRequest, response: Response, actor: str = Depends(require_user)):
+async def create_task(body: TaskRequest, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
     workbench = await _workbench_access(actor, response, maintain=True, action="TASK_CREATE")
-    return await _workbench_action(workbench.create_task(body, actor))
+    return await _workbench_action(workbench.create_task(body, actor,idempotency_key=idempotency_key))
 
 
 @router.get("/online-failures")
@@ -434,9 +443,9 @@ async def online_failure_capture(body: OnlineCaptureRequest, response: Response,
 
 
 @router.post("/experiments", status_code=202)
-async def create_experiment(body: ExperimentRequest, response: Response, actor: str = Depends(require_user)):
+async def create_experiment(body: ExperimentRequest, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
     workbench = await _workbench_access(actor, response, maintain=True, action="EXPERIMENT_CREATE")
-    return await _workbench_action(workbench.experiment(body, actor))
+    return await _workbench_action(workbench.experiment(body, actor,idempotency_key=idempotency_key))
 
 
 @router.get("/experiments")
@@ -487,6 +496,6 @@ async def failure_detail(failure_id: str, response: Response, actor: str = Depen
 
 
 @router.post("/failures/{failure_id}/replay", status_code=202)
-async def replay_failure(failure_id: str, body: Variant, response: Response, actor: str = Depends(require_user)):
+async def replay_failure(failure_id: str, body: Variant, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
     workbench = await _workbench_access(actor, response, maintain=True, action="FAILURE_REPLAY")
-    return await _workbench_action(workbench.replay(failure_id, body, actor))
+    return await _workbench_action(workbench.replay(failure_id, body, actor,idempotency_key=idempotency_key))

@@ -6,6 +6,7 @@ Historical code is compared through persisted evidence, never executed from inpu
 from datetime import datetime, timezone
 import json
 import os
+import re
 from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -69,7 +70,7 @@ class CaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     runId: str = Field(min_length=1, max_length=36)
     scenarioId: str = Field(min_length=1, max_length=64)
-    repetition: int = Field(default=1, ge=1, le=20)
+    repetition: int = Field(default=1, ge=1, le=3)
     title: str = Field(min_length=1, max_length=200)
 
 
@@ -93,6 +94,16 @@ def real_suite(owner):
         "fixture": {**analyst.fixture, "question": "请先读取 /skills/procurement/procurement-analysis/SKILL.md，参考技能分析采购10个传感器，预算1500、交期14天，再用 procurement_compare 比价。只给简短结论，不下单。"},
         "assertions": (*analyst.assertions, analyst.assertions[-1].model_copy(update={"type": "skill_loaded", "expected": True}))})
     return suite.model_copy(update={"scenarios": (*suite.scenarios, skill_case)})
+
+
+class TaskKeyConflict(EvaluationConflictError):
+    pass
+
+
+class EnqueuedIds(list):
+    def __init__(self, ids, experiment_id=None):
+        super().__init__(ids)
+        self.experiment_id = experiment_id
 
 
 class Workbench:
@@ -192,9 +203,30 @@ class Workbench:
             repetitionCount=suite.scenarios[0].repetitions, startedAt=_now(),
             failureCaseId=failure_id, experimentId=experiment_id, experimentArm=arm, **prices)
 
-    async def enqueue(self, manifests, actor, *, failure_id=None):
+    async def cached_task(self, actor, operation, key, body):
+        if key is None: return None
+        if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}", key): raise ValueError("无效的任务幂等标识")
+        async with self.storage.cursor() as cur:
+            await cur.execute("SELECT body_hash,result_json,expires_at>UTC_TIMESTAMP(6) AS valid FROM evaluation_task_keys WHERE actor=%s AND operation=%s AND idempotency_key=%s",(actor,operation,key))
+            row=await cur.fetchone()
+        if not row: return None
+        if not row["valid"]: raise TaskKeyConflict("该重试标识已过期，请核对原任务后明确新建")
+        if row["body_hash"] != digest(body): raise TaskKeyConflict("同一重试标识不能用于不同评测内容")
+        return json.loads(row["result_json"]) if isinstance(row["result_json"],str) else row["result_json"]
+
+    async def enqueue(self, manifests, actor, *, failure_id=None, key=None, operation="task", body=None):
         ids = []
         async with self.storage.cursor(transaction=True) as cur:
+            if key:
+                if not re.fullmatch(r"[A-Za-z0-9_-]{8,128}",key): raise ValueError("无效的任务幂等标识")
+                await cur.execute("INSERT INTO evaluation_task_keys(actor,operation,idempotency_key,body_hash,expires_at) VALUES(%s,%s,%s,%s,UTC_TIMESTAMP(6)+INTERVAL 24 HOUR) ON DUPLICATE KEY UPDATE idempotency_key=VALUES(idempotency_key)",(actor,operation,key,digest(body)))
+                await cur.execute("SELECT body_hash,result_json,expires_at>UTC_TIMESTAMP(6) AS valid FROM evaluation_task_keys WHERE actor=%s AND operation=%s AND idempotency_key=%s FOR UPDATE",(actor,operation,key))
+                prior=await cur.fetchone()
+                if not prior["valid"]: raise TaskKeyConflict("该重试标识已过期，请核对原任务后明确新建")
+                if prior["body_hash"] != digest(body): raise TaskKeyConflict("同一重试标识不能用于不同评测内容")
+                if prior["result_json"]:
+                    saved=json.loads(prior["result_json"]) if isinstance(prior["result_json"],str) else prior["result_json"]
+                    return EnqueuedIds(saved["ids"],saved.get("experimentId"))
             if failure_id:
                 await cur.execute("SELECT failure_id FROM evaluation_failures WHERE failure_id=%s FOR UPDATE", (failure_id,))
                 await cur.fetchone()
@@ -212,15 +244,24 @@ class Workbench:
                 await cur.execute("INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) VALUES(%s,'TASK_CREATE','EVALUATION_RUN',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))",
                     (actor, run_id, json.dumps({"experimentId": manifest.experimentId, "failureCaseId": failure_id})))
                 ids.append(run_id)
-        return ids
+            if key:
+                saved={"ids":ids,"experimentId":manifests[0].experimentId}
+                await cur.execute("UPDATE evaluation_task_keys SET result_json=%s WHERE actor=%s AND operation=%s AND idempotency_key=%s",(json.dumps(saved),actor,operation,key))
+        return EnqueuedIds(ids,manifests[0].experimentId)
 
-    async def create_task(self, request, actor):
+    async def create_task(self, request, actor, *, idempotency_key=None):
+        body=request.model_dump(mode="json")
+        saved=await self.cached_task(actor,"task",idempotency_key,body)
+        if saved: return {"runId":saved["ids"][0],"status":"QUEUED"}
         suite = await self.prepare(request, actor)
         manifest = await self.manifest(suite, request, mode=request.executionMode)
-        ids = await self.enqueue([manifest], actor)
+        ids = await self.enqueue([manifest], actor,key=idempotency_key,operation="task",body=body)
         return {"runId": ids[0], "status": "QUEUED"}
 
-    async def experiment(self, request, actor):
+    async def experiment(self, request, actor, *, idempotency_key=None):
+        body=request.model_dump(mode="json")
+        saved=await self.cached_task(actor,"experiment",idempotency_key,body)
+        if saved: return {"experimentId":saved["experimentId"],"baselineRunId":saved["ids"][0],"candidateRunId":saved["ids"][1],"status":"QUEUED"}
         if request.task.executionMode != "experiment":
             raise ValueError("模型、提示词和技能对比需要真实实验模式")
         suite = await self.prepare(request.task, actor)
@@ -229,8 +270,8 @@ class Workbench:
                      for arm, variant in (("baseline", request.baseline), ("candidate", request.candidate))]
         if all(getattr(manifests[0], k) == getattr(manifests[1], k) for k in ("modelId", "promptFingerprint", "skillVariant")):
             raise ValueError("请至少改变模型、提示词或技能中的一项")
-        ids = await self.enqueue(manifests, actor)
-        return {"experimentId": experiment_id, "baselineRunId": ids[0], "candidateRunId": ids[1], "status": "QUEUED"}
+        ids = await self.enqueue(manifests, actor,key=idempotency_key,operation="experiment",body=body)
+        return {"experimentId": ids.experiment_id, "baselineRunId": ids[0], "candidateRunId": ids[1], "status": "QUEUED"}
 
     async def capture(self, request, actor):
         report = await self.repository.get_report(request.runId)
@@ -268,7 +309,10 @@ class Workbench:
             raise ValueError("失败案例快照指纹不一致")
         return row, snapshot
 
-    async def replay(self, failure_id, variant, actor):
+    async def replay(self, failure_id, variant, actor, *, idempotency_key=None):
+        body={"failureId":failure_id,"variant":variant.model_dump(mode="json")}
+        saved=await self.cached_task(actor,"replay",idempotency_key,body)
+        if saved: return {"failureId":failure_id,"runId":saved["ids"][0],"status":"QUEUED"}
         row, snapshot = await self.failure(failure_id)
         if digest(load_default_inputs()[1]) != digest(snapshot["fixtures"]):
             raise ValueError("冻结的测试数据与当前版本不同，需恢复对应数据版本后再重跑")
@@ -277,7 +321,7 @@ class Workbench:
         request = TaskRequest(executionMode=mode, repetitions=3 if mode == "experiment" else 1, **variant.model_dump())
         suite = await self.prepare(request, actor, frozen=snapshot["suite"])
         manifest = await self.manifest(suite, variant, mode=mode, failure_id=failure_id)
-        ids = await self.enqueue([manifest], actor, failure_id=failure_id)
+        ids = await self.enqueue([manifest], actor, failure_id=failure_id,key=idempotency_key,operation="replay",body=body)
         return {"failureId": failure_id, "runId": ids[0], "status": "QUEUED"}
 
     async def failures(self, *, page=1, size=20):

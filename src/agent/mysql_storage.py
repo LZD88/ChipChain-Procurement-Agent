@@ -372,6 +372,8 @@ from agent.prompt_releases.ddl import DDL as PROMPT_DDL
 APPLICATION_DDL.update(PROMPT_DDL)
 from agent.diagnostics import DDL as DIAGNOSTIC_DDL
 APPLICATION_DDL.update(DIAGNOSTIC_DDL)
+from agent.evaluation.operations import DDL as OPERATIONS_DDL
+APPLICATION_DDL.update(OPERATIONS_DDL)
 from agent.evaluation.workbench import WORKBENCH_DDL
 APPLICATION_DDL.update(WORKBENCH_DDL)
 from agent.evaluation.online_failures import ONLINE_DDL

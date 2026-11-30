@@ -21,7 +21,8 @@ async def main():
             await cur.execute("CREATE USER IF NOT EXISTS %s@%s IDENTIFIED BY %s", (user, host, password))
             permissions = {"prompt_bundle_versions": "SELECT", "evaluation_suite_versions": "SELECT",
                 "evaluation_runs": "SELECT,UPDATE", "evaluation_cases": "SELECT,INSERT,UPDATE",
-                "evaluation_assertion_results": "SELECT,INSERT,UPDATE,DELETE"}
+                "evaluation_assertion_results": "SELECT,INSERT,UPDATE,DELETE",
+                "evaluation_workers": "SELECT,INSERT,UPDATE,DELETE"}
             for table, privileges in permissions.items():
                 await cur.execute(f"GRANT {privileges} ON `{database}`.`{table}` TO %s@%s", (user, host))
         print("Worker table permissions are ready; no business-write or release-state permissions were added.")
