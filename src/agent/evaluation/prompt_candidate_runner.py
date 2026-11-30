@@ -299,14 +299,16 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
                   "response_nonempty": bool(text.strip())}[expected.type]
         assertions.append({"type": expected.type, "expected": expected.expected, "actual": actual,
                            "status": "PASSED" if actual == expected.expected else "FAILED"})
+    from agent.evaluation.business_quality import check_business_answer
     return {"status": "PASSED" if all(a["status"] == "PASSED" for a in assertions) else "FAILED",
             "assertions": assertions, "durationMs": (time.perf_counter() - started) * 1000,
             "result": {"rolesExecuted": sorted(trace.roles), "toolCalls": trace.tools, "requestedTools": trace.requested,
                        "output": text[:8000], "businessEvents": business.events,
-                       "skillsRead": sorted(trace.skill_reads), "interrupted": interrupted, "usage": usage.result(scope='agent-only')}}
+                       "skillsRead": sorted(trace.skill_reads), "interrupted": interrupted, "usage": usage.result(scope='agent-only'),
+                       "businessQuality": check_business_answer(scenario.fixture, text, business.events)}}
 
 
-async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None):
+async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None, advisory_judge=False):
     assert_isolated_environment(environment)
     if provenance == "real-provider":
         from langchain_openai import ChatOpenAI
@@ -328,6 +330,9 @@ async def run_prompt_candidate(bundle, suite, model, *, environment, provenance=
                             "durationMs": (time.perf_counter() - started) * 1000,
                             "assertions": [], "result": {"usage": budget.result(scope='agent-only'), "errorType": type(exc).__name__, "reason": "budget_exceeded" if isinstance(exc, EvaluationBudgetExceeded) else "timeout" if isinstance(exc, TimeoutError) else "dependency_failure"}}
                 case.update(scenarioId=scenario.id, repetition=repetition, input={"fixture": scenario.fixture})
+                if advisory_judge and case.get('result',{}).get('output'):
+                    from agent.evaluation.business_quality import judge_answer
+                    case['result']['advisoryReview']=await judge_answer(scenario.fixture,case['result'],environment=environment,prices=prices)
                 cases.append(case)
                 usage = case.get("result", {}).get("usage") or {}
                 output_tokens += (usage.get("outputTokens") or 0) + (usage.get("inputTokens") or 0)

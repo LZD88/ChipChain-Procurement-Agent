@@ -23,6 +23,7 @@ from agent.mysql_storage import mysql_storage
 from api_view.auth import require_same_origin_request, require_user
 from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, CaptureRequest, Variant, experiment_summary, TaskKeyConflict
 from agent.evaluation.online_failures import OnlineCaptureRequest, list_online_failures, capture_online_failure
+from agent.evaluation.triage import TriageUpdate,ReviewUpdate,annotation,save_annotation,reviews_for_run
 
 
 router = APIRouter(
@@ -250,7 +251,7 @@ async def run_detail(
     if report is None:
         raise _error(404, "评测运行不存在")
     _no_store(response)
-    return portable_report(report)
+    return portable_report({**report,'reviews':await reviews_for_run(mysql_storage,run_id)})
 
 
 @router.post("/runs/{run_id}/cancel", status_code=202)
@@ -380,6 +381,7 @@ async def export_run(
     report = await repository.get_report(run_id)
     if report is None:
         raise _error(404, "评测运行不存在")
+    report={**report,'reviews':await reviews_for_run(mysql_storage,run_id)}
     body = portable_report(report)
     await repository.record_audit(
         actor_user_id=actor, action="RUN_EXPORT", resource_type="EVALUATION_RUN",
@@ -493,6 +495,26 @@ async def failure_detail(failure_id: str, response: Response, actor: str = Depen
         await cur.execute("SELECT run_id,created_at FROM evaluation_failure_replays WHERE failure_id=%s ORDER BY replay_id DESC LIMIT 100", (failure_id,))
         history = list(await cur.fetchall())
     return {"failureId": failure_id, "title": row["title"], "snapshot": snapshot, "replays": history}
+
+
+@router.get('/failures/{failure_id}/triage')
+async def read_triage(failure_id:str,response:Response,actor:str=Depends(require_user)):
+    wb=await _workbench_access(actor,response)
+    await _workbench_action(wb.failure(failure_id))
+    return await annotation(mysql_storage,'failure:'+failure_id)
+
+@router.put('/failures/{failure_id}/triage')
+async def update_triage(failure_id:str,body:TriageUpdate,response:Response,actor:str=Depends(require_user)):
+    wb=await _workbench_access(actor,response,maintain=True,action='FAILURE_TRIAGE')
+    await _workbench_action(wb.failure(failure_id))
+    return await _workbench_action(save_annotation(mysql_storage,'failure:'+failure_id,body,actor))
+
+@router.put('/runs/{run_id}/cases/{scenario_id}/{repetition}/review')
+async def update_review(run_id:str,scenario_id:str,repetition:int,body:ReviewUpdate,response:Response,actor:str=Depends(require_user)):
+    wb=await _workbench_access(actor,response,maintain=True,action='CASE_REVIEW')
+    report=await wb.repository.get_report(run_id)
+    if not report or not any(c['scenarioId']==scenario_id and c.get('repetition',1)==repetition for c in report['cases']):raise _error(404,'案例不存在')
+    return await _workbench_action(save_annotation(mysql_storage,f'review:{run_id}:{scenario_id}:{repetition}',body,actor))
 
 
 @router.post("/failures/{failure_id}/replay", status_code=202)

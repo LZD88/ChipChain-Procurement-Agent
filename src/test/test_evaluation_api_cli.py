@@ -130,6 +130,8 @@ def api(monkeypatch):
 
     monkeypatch.setattr(evaluations, "EvaluationRepository", lambda _storage: repository)
     monkeypatch.setattr(evaluations.mysql_storage, "has_capability", has_capability)
+    from unittest.mock import AsyncMock
+    monkeypatch.setattr(evaluations,'reviews_for_run',AsyncMock(return_value={}))
     app = FastAPI()
     app.include_router(evaluations.router, prefix="/api")
     app.dependency_overrides[require_user] = current_actor

@@ -56,6 +56,7 @@ class TaskRequest(Variant):
     suiteVersion: int = Field(default=1, ge=1)
     executionMode: Literal["rule-contract", "workflow-safety", "experiment"] = "experiment"
     repetitions: int = Field(default=1, ge=1, le=20)
+    advisoryJudge: bool = False
     scenarioIds: list[str] | None = Field(default=None, min_length=1, max_length=40)
 
 
@@ -206,7 +207,7 @@ class Workbench:
             failureCaseId=failure_id, experimentId=experiment_id, experimentArm=arm,
             accountingVersion='invocation-v2',accountingScope='agent-only',priceConfiguration=price_snapshot,
             priceFingerprint=UsageRecorder(prices=price_snapshot).price_fingerprint,
-            **prices)
+            advisoryJudge=getattr(variant,'advisoryJudge',False), **prices)
 
     async def cached_task(self, actor, operation, key, body):
         if key is None: return None
@@ -273,6 +274,7 @@ class Workbench:
         experiment_id = str(uuid4())
         manifests = [await self.manifest(suite, variant, mode="experiment", experiment_id=experiment_id, arm=arm)
                      for arm, variant in (("baseline", request.baseline), ("candidate", request.candidate))]
+        manifests=[m.model_copy(update={'advisoryJudge':request.task.advisoryJudge}) for m in manifests]
         if all(getattr(manifests[0], k) == getattr(manifests[1], k) for k in ("modelId", "promptFingerprint", "skillVariant")):
             raise ValueError("请至少改变模型、提示词或技能中的一项")
         ids = await self.enqueue(manifests, actor,key=idempotency_key,operation="experiment",body=body)
@@ -344,6 +346,9 @@ class Workbench:
                     resolved = (report["status"] == "COMPLETED" and len(cases) == expected and all(c["status"] == "PASSED" and c["assertions"] and all(a["status"] == "PASSED" for a in c["assertions"]) for c in cases))
                     state = "RESOLVED" if resolved else "REPLAYING" if report["status"] in {"QUEUED", "RUNNING"} else "OPEN"
                 row.update(state=state, latestRunId=latest["run_id"] if latest else None, latestStatus=report["status"] if report else None)
+        from agent.evaluation.triage import annotation
+        for row in rows:
+            row['triage']=await annotation(self.storage,'failure:'+row['failure_id'])
         return rows
 
 

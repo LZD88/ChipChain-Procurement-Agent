@@ -63,7 +63,7 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
                 raise asyncio.CancelledError()
         report = await run_prompt_candidate(bundle, suite, model, environment=environment,
                                             provenance="real-provider", on_case=persist,
-                                            prices=manifest.get('priceConfiguration',{}),
+                                            prices=manifest.get('priceConfiguration',{}),advisory_judge=manifest.get('advisoryJudge',False),
                                             skill_variant=manifest.get("skillVariant", "current") if experiment else "current")
         report["executionMode"] = run["execution_mode"]
         persisted = await repository.get_report(run_id)

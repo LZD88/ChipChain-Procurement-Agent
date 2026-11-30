@@ -37,11 +37,17 @@ async def test_capture_actual_rule_failure_then_replay_after_fix(prompt_db):
     frozen = (await wb.failure(failure["failureId"]))[1]
     assert frozen["case"]["result"]["recommendedPartId"] == 999
     assert frozen["suite"]["scenarios"][0]["assertions"][0]["expected"] == 1
-    replay = await wb.replay(failure["failureId"], Variant(), "alice")
+    from agent.evaluation.triage import save_annotation,TriageUpdate
+    await save_annotation(prompt_db,'failure:'+failure['failureId'],TriageUpdate(revision=0,assignee='alice',status='READY_FOR_VERIFICATION',reason='quality'),'alice')
+    assert (await wb.failures())[0]['state']=='OPEN'
+    replay = await wb.replay(failure["failureId"], Variant(), "alice",idempotency_key='failure-replay')
+    assert await wb.replay(failure["failureId"], Variant(), "alice",idempotency_key='failure-replay') == replay
     assert (await wb.failures())[0]["state"] == "REPLAYING"
     assert await repo.claim_next_run(worker_id="fixed-rule-test") == replay["runId"]
     await execute_run(repo, replay["runId"], environment={})
+    assert await wb.replay(failure["failureId"], Variant(), "alice",idempotency_key='failure-replay') == replay
     assert (await wb.failures())[0]["state"] == "RESOLVED"
+    assert (await wb.failures())[0]['triage']['status']=='READY_FOR_VERIFICATION'
     assert (await wb.failure(failure["failureId"]))[1] == frozen
     with pytest.raises(ValueError, match="实际失败"):
         await wb.capture(CaptureRequest(runId=replay["runId"], scenarioId="successful-recommendation", title="not a failure"), "alice")
