@@ -65,7 +65,7 @@ async def judge_answer(fixture,result,*,environment,prices=None,model=None):
         parsed=JudgeResult.model_validate(json.loads(content))
         from agent.evidence_sanitizer import reject_secret_bearing
         reject_secret_bearing(parsed.model_dump())
-        return {'status':'AVAILABLE','version':'advisory-judge-v1','model':'deepseek-flash','rubric':parsed.model_dump(),
+        return {'status':'AVAILABLE','version':'advisory-judge-v1','rubricVersion':'grounded-complete-clear-v1','model':'deepseek-flash','rubric':parsed.model_dump(),
                 'usage':usage.result(scope='advisory-review'),'advisory':True}
     except asyncio.CancelledError:raise
     except Exception as error:

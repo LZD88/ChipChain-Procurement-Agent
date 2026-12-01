@@ -57,6 +57,7 @@ class TaskRequest(Variant):
     executionMode: Literal["rule-contract", "workflow-safety", "experiment"] = "experiment"
     repetitions: int = Field(default=1, ge=1, le=20)
     advisoryJudge: bool = False
+    evaluationPurpose: Literal['regression','acceptance'] = 'regression'
     scenarioIds: list[str] | None = Field(default=None, min_length=1, max_length=40)
 
 
@@ -144,6 +145,10 @@ class Workbench:
         return published
 
     async def prepare(self, request, actor, *, frozen=None):
+        source_metadata = None
+        if not frozen:
+            from agent.evaluation.quality_loop import ensure_executable
+            source_metadata = await ensure_executable(self.storage,request.suiteId,request.suiteVersion,request.evaluationPurpose)
         if frozen:
             source = EvaluationSuite.model_validate(frozen)
         elif request.suiteId == "agent-real":
@@ -175,10 +180,17 @@ class Workbench:
             raise ValueError("所选模式没有这些场景")
         payload = {"title": source.title, "owner": actor, "fixtureVersion": source.fixtureVersion, "scenarios": scenarios}
         # Owner is provenance, not part of the scenario identity used across users.
-        suite_id = "wb-" + digest({k: v for k, v in payload.items() if k != "owner"})[:32]
+        identity = {k: v for k, v in payload.items() if k != "owner"}
+        if source_metadata is not None: identity['reviewedSource'] = {k:v for k,v in source_metadata.items() if k!='updatedBy'}
+        suite_id = "wb-" + digest(identity)[:32]
         existing = await self.repository.get_suite(suite_id, 1)
         suite = EvaluationSuite.model_validate(existing["suite"] if existing else {"suiteId": suite_id, **payload})
         await self.publish(suite)
+        if not frozen:
+            # Execution snapshots remain immutable; metadata is a copy of the reviewed source.
+            async with self.storage.cursor() as cur:
+                await cur.execute('''INSERT IGNORE INTO evaluation_suite_governance VALUES(%s,1,%s,1,%s,UTC_TIMESTAMP(6))''',
+                    (suite.suiteId,json.dumps({k:v for k,v in source_metadata.items() if k not in {'revision','updatedBy'}}),actor))
         return suite
 
     async def manifest(self, suite, variant, *, mode, failure_id=None, experiment_id=None, arm=None):

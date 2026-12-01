@@ -380,6 +380,8 @@ from agent.evaluation.workbench import WORKBENCH_DDL
 APPLICATION_DDL.update(WORKBENCH_DDL)
 from agent.evaluation.online_failures import ONLINE_DDL
 APPLICATION_DDL.update(ONLINE_DDL)
+from agent.evaluation.quality_loop import DDL as QUALITY_LOOP_DDL
+APPLICATION_DDL.update(QUALITY_LOOP_DDL)
 
 
 async def _ensure_application_tables(cur):

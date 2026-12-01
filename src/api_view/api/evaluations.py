@@ -219,6 +219,8 @@ async def create_run(
         raise _error(422, "评测套件版本不存在")
     if suite["content_fingerprint"] != manifest.suiteFingerprint:
         raise _error(422, "运行清单与已发布套件指纹不一致")
+    from agent.evaluation.quality_loop import ensure_executable
+    await _workbench_action(ensure_executable(mysql_storage,manifest.suiteId,manifest.suiteVersion))
     run_id = str(uuid.uuid4())
     await repository.create_run(
         run_id=run_id,
