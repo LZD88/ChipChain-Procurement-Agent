@@ -29,7 +29,7 @@ if hasattr(sys.stderr, "reconfigure"):
 PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env", override=False, encoding="utf-8")
 BACKEND_PORT = 8090
-FRONTEND_PORT = 3000
+FRONTEND_PORT = int(os.getenv('FRONTEND_PORT', '3000'))
 LAUNCH_ENV = "DEEPAGENT_LAUNCH_ID"
 LAUNCH_HEADER = "X-DeepAgent-Launch-Id"
 
