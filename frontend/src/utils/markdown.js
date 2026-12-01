@@ -1,13 +1,31 @@
 import MarkdownIt from 'markdown-it'
-import hljs from 'highlight.js'
+import hljs from 'highlight.js/lib/core'
+import python from 'highlight.js/lib/languages/python'
+import javascript from 'highlight.js/lib/languages/javascript'
+import json from 'highlight.js/lib/languages/json'
+import sql from 'highlight.js/lib/languages/sql'
+import bash from 'highlight.js/lib/languages/bash'
+import xml from 'highlight.js/lib/languages/xml'
 import { normalizeImageSource } from './images.js'
+
+for (const [name, language] of Object.entries({ python, javascript, json, sql, bash, xml })) hljs.registerLanguage(name, language)
+let fullHighlighter, loadingHighlighter
+function loadMoreLanguages() {
+  if (typeof window === 'undefined' || loadingHighlighter) return
+  loadingHighlighter = import('highlight.js').then(module => {
+    fullHighlighter = module.default
+    window.dispatchEvent(new Event('markdown:languages-ready'))
+  }).catch(() => { loadingHighlighter = null })
+}
 
 const md = new MarkdownIt({
   html: false, breaks: true, linkify: true, typographer: true,
   highlight(text, language) {
-    if (language && hljs.getLanguage(language)) {
-      try { return hljs.highlight(text, { language }).value } catch { /* 使用纯文本 */ }
+    const engine = fullHighlighter || hljs
+    if (language && engine.getLanguage(language)) {
+      try { return engine.highlight(text, { language }).value } catch { /* 使用纯文本 */ }
     }
+    if (language && !fullHighlighter) loadMoreLanguages()
     return ''
   }
 })

@@ -3,10 +3,14 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, ref, onMounted, onBeforeUnmount } from 'vue'
 import { renderMarkdown } from '../utils/markdown.js'
 const props = defineProps({ content: { type: String, default: '' }, showImages: { type: Boolean, default: true } })
-const renderedContent = computed(() => renderMarkdown(props.content, props.showImages))
+const languageRevision = ref(0)
+const refreshLanguages = () => { languageRevision.value++ }
+onMounted(() => window.addEventListener('markdown:languages-ready', refreshLanguages))
+onBeforeUnmount(() => window.removeEventListener('markdown:languages-ready', refreshLanguages))
+const renderedContent = computed(() => { void languageRevision.value; return renderMarkdown(props.content, props.showImages) })
 function imageError(event) {
   const image = event.target
   if (image.tagName !== 'IMG') return

@@ -38,9 +38,9 @@
 </template>
 
 <script setup>
-import { computed } from 'vue'
+import { computed, defineAsyncComponent } from 'vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
-import ChartPreview from './ChartPreview.vue'
+const ChartPreview = defineAsyncComponent(() => import('./ChartPreview.vue'))
 import { getCallId, getToolLabel, getToolSummary, getToolTarget, getToolStatus, formatToolArgs, parseToolArgs } from '../utils/toolCalls.js'
 import { getToolImages, parseResult } from '../utils/images.js'
 const props = defineProps({ tools: { type: Array, default: () => [] }, streaming: { type: Boolean, default: false }, imagesOnly: Boolean, hideImages: Boolean })

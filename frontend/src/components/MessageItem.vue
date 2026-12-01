@@ -45,7 +45,7 @@
         <MarkdownRenderer :content="message.content" />
         <p v-if="!message.content" class="reply-status" :class="{ active: isStreaming }" role="status">{{ isStreaming ? processingStatus : '本轮暂无文字答复，可展开查看执行过程。' }}</p>
         <span v-if="isStreaming && message.content" class="typing-cursor">▋</span>
-        <ChartPreview v-for="image in message.images || []" :key="image" :source="image" title="分析图表" />
+        <template v-if="message.images?.length"><ChartPreview v-for="image in message.images" :key="image" :source="image" title="分析图表" /></template>
         <button v-if="message.requestId && message.content && !isStreaming" class="answer-feedback" type="button" @click="$emit('feedback', { requestId: message.requestId, question: message.question || '', answer: message.content })">回答有问题？反馈与证据</button>
       </div>
     </div>
@@ -56,7 +56,8 @@
 <script setup>
 import MarkdownRenderer from './MarkdownRenderer.vue'
 import ToolCallPanel from './ToolCallPanel.vue'
-import ChartPreview from './ChartPreview.vue'
+import { defineAsyncComponent } from 'vue'
+const ChartPreview = defineAsyncComponent(() => import('./ChartPreview.vue'))
 import { getSourceName } from '../utils/messageSources.js'
 defineEmits(['feedback'])
 

@@ -116,13 +116,13 @@
 
 <script setup>
 import { createConversations } from './utils/conversations.js'
-import { computed, nextTick, ref, onMounted, onBeforeUnmount } from 'vue'
+import { computed, nextTick, ref, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatArea from './components/ChatArea.vue'
 import InputArea from './components/InputArea.vue'
 import InterruptBanner from './components/InterruptBanner.vue'
-import DecisionEvidencePanel from './components/DecisionEvidencePanel.vue'
-import FeedbackPanel from './components/FeedbackPanel.vue'
+const DecisionEvidencePanel = defineAsyncComponent(() => import('./components/DecisionEvidencePanel.vue'))
+const FeedbackPanel = defineAsyncComponent(() => import('./components/FeedbackPanel.vue'))
 import { feedbackQuote } from './api/feedback.js'
 import { streamChat, resumeChat } from './api/chat.js'
 import {

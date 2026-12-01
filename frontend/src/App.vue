@@ -9,10 +9,10 @@
 </template>
 
 <script setup>
-import { onMounted, onBeforeUnmount, ref } from 'vue'
+import { onMounted, onBeforeUnmount, ref, defineAsyncComponent } from 'vue'
 import AuthPage from './components/AuthPage.vue'
-import ChatWorkspace from './ChatWorkspace.vue'
-import PromptReleases from './components/PromptReleases.vue'
+const ChatWorkspace = defineAsyncComponent(() => import('./ChatWorkspace.vue'))
+const PromptReleases = defineAsyncComponent(() => import('./components/PromptReleases.vue'))
 import { currentUser, logout } from './api/auth.js'
 
 const checking = ref(true)
