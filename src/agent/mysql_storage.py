@@ -307,6 +307,7 @@ APPLICATION_DDL = {
         cancel_requested_at DATETIME(6) NULL,
         lease_owner VARCHAR(128) NULL,
         lease_expires_at DATETIME(6) NULL,
+        execution_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
         created_at DATETIME(6) NOT NULL,
         started_at DATETIME(6) NULL,
         finished_at DATETIME(6) NULL,
@@ -318,6 +319,7 @@ APPLICATION_DDL = {
     "evaluation_cases": """CREATE TABLE IF NOT EXISTS evaluation_cases (
         run_id CHAR(36) NOT NULL,
         scenario_id VARCHAR(64) NOT NULL,
+        execution_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
         repetition INT UNSIGNED NOT NULL DEFAULT 1,
         status VARCHAR(32) NOT NULL,
         input_json JSON NOT NULL,
@@ -332,6 +334,7 @@ APPLICATION_DDL = {
     "evaluation_assertion_results": """CREATE TABLE IF NOT EXISTS evaluation_assertion_results (
         run_id CHAR(36) NOT NULL,
         scenario_id VARCHAR(64) NOT NULL,
+        execution_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
         repetition INT UNSIGNED NOT NULL DEFAULT 1,
         assertion_index INT UNSIGNED NOT NULL,
         assertion_type VARCHAR(64) NOT NULL,
@@ -390,6 +393,8 @@ async def _ensure_application_tables(cur):
         await _create_table_if_missing(cur, table_name, ddl)
     from agent.prompt_releases.ddl import ensure_immutable_versions
     await ensure_immutable_versions(cur)
+    from agent.evaluation.execution_schema import ensure_execution_generations
+    await ensure_execution_generations(cur)
 
 
 def _json_default(value):
