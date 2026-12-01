@@ -70,6 +70,8 @@ npm --prefix frontend install
 
 依赖仅在 `pyproject.toml` 维护，`requirements.txt` 统一安装当前项目；
 版本与已验证的 DeepAgents 0.7.18 环境对齐。技能脚本在沙箱中安装自己的依赖。
+实验目录使用独立环境，不要用混合实验环境的 `pip freeze` 覆盖运行依赖；
+OpenTelemetry 核心与 exporter 使用 1.44.0，配套 instrumentation 0.65b0。
 复制 `.env.example` 为 `.env` 并填写模型密钥、MySQL 凭据和 `ANALYSIS_MCP_URL`；
 已有 `.env` 时直接编辑，避免覆盖已有凭据。博查联网搜索的 `BOCHA_API_KEY` 可选。
 模型名称、参数和沙箱设置分别在 `src/agent/config.py`、`src/agent/backends/sandbox_setup.py` 中维护。
