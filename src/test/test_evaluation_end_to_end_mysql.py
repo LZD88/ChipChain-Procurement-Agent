@@ -99,7 +99,7 @@ async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_
                 manifest=_manifest(suite, fixtures, mode=mode, repetitions=repetitions),
             )
             assert await repository.claim_next_run(worker_id="e2e-worker") == run_id
-            assert await execute_run(repository, run_id, environment={}) is True
+            assert await execute_run(repository, run_id, claim_token="e2e-worker", environment={}) is True
             report = await repository.get_report(run_id)
             assert report["status"] == "COMPLETED"
             assert report["incomplete"] is False

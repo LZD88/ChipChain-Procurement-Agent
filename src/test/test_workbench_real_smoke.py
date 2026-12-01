@@ -14,7 +14,7 @@ async def test_real_answer_and_advisory_review_in_disposable_database(prompt_db)
  environment={k:v for k,v in os.environ.items() if k not in {'JAVA_API_USERNAME','JAVA_API_PASSWORD','ERP_API_TOKEN','ERP_MCP_URL'}}
  wb=Workbench(prompt_db);task=await wb.create_task(TaskRequest(scenarioIds=['light-chat'],repetitions=1,advisoryJudge=True),'alice')
  await wb.repository.claim_next_run(worker_id='real-smoke')
- await execute_run(wb.repository,task['runId'],environment=environment)
+ await execute_run(wb.repository,task['runId'],claim_token='real-smoke',environment=environment)
  report=await wb.repository.get_report(task['runId'])
  assert report['status']=='COMPLETED' and len(report['cases'])==1,{k:report['aggregate'].get(k) for k in ('reason','errorType')}
  result=report['cases'][0]['result']

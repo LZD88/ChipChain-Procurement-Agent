@@ -207,6 +207,13 @@ async def test_candidate_claim_loss_does_not_crash_worker(failure):
     from agent.evaluation.prompt_worker import execute_candidate
     from agent.evaluation.repository import EvaluationConflictError
     repository = SimpleNamespace(persist_candidate=AsyncMock(side_effect=EvaluationConflictError('frozen')),
-        get_report=AsyncMock(return_value={'status': 'FAILED', 'cases': []}))
+        get_report=AsyncMock(return_value={'status': 'FAILED', 'cases': []}),
+        renew_lease=AsyncMock(return_value=True),
+        persist_execution=AsyncMock(side_effect=EvaluationConflictError('frozen')))
     with patch('agent.evaluation.prompt_worker.assert_isolated_environment', side_effect=failure):
-        assert await execute_candidate(repository, {'run_id': 'run', 'lease_owner': 'old'}, environment={}) is False
+        run = {'run_id':'run','lease_owner':'old','status':'RUNNING'}
+        if isinstance(failure,asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await execute_candidate(repository,run,environment={})
+        else:
+            assert await execute_candidate(repository,run,environment={}) is False

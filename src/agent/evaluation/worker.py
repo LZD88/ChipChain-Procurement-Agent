@@ -56,13 +56,28 @@ async def create_worker_storage(settings: WorkerSettings) -> MySQLStorage:
     )
     storage = MySQLStorage()
     storage.pool = pool
+    from agent.evaluation.execution_schema import require_execution_schema
+    try:
+        async with storage.cursor() as cur:
+            await require_execution_schema(cur)
+    except BaseException:
+        await storage.close()
+        raise
     return storage
 
 
-async def execute_run(repository: EvaluationRepository, run_id: str, *, environment=None):
+async def execute_run(repository: EvaluationRepository, run_id: str, *, claim_token=None, environment=None, lease_seconds=120):
+    from agent.evaluation.execution_control import controlled_execution
     run = await repository.get_run(run_id)
-    if run is None:
+    if run is None or not claim_token or run.get('lease_owner') != claim_token or run.get('status') != 'RUNNING':
         return False
+    return await controlled_execution(repository, run,
+        lambda: _execute_claimed(repository, run, environment=environment, lease_seconds=lease_seconds),
+        lease_seconds=lease_seconds)
+
+
+async def _execute_claimed(repository, run, *, environment=None, lease_seconds=120):
+    run_id, token = run['run_id'], run['lease_owner']
     if run["execution_mode"] in {"prompt-candidate", "experiment"}:
         from agent.evaluation.prompt_worker import execute_candidate
         from agent.platform.runtime import runtime_configuration, pin_configuration, reset_configuration
@@ -75,17 +90,17 @@ async def execute_run(repository: EvaluationRepository, run_id: str, *, environm
             if langfuse_integration.client:
                 bundle = await PromptRepository(repository.storage).get_version(run["manifest"]["promptVersion"])
                 await asyncio.to_thread(langfuse_integration.sync_bundle, bundle)
-            return await execute_candidate(repository, run, environment=environment)
+            return await execute_candidate(repository, run, environment=environment, lease_seconds=lease_seconds, controlled=True)
         finally:
             EVALUATION_RUN.reset(evaluation_token)
             reset_configuration(configuration_token)
     if await repository.cancellation_requested(run_id):
-        return await repository.finish_run(run_id, status="CANCELLED", result={
+        return await repository.finish_run(run_id, claim_token=token, status="CANCELLED", result={
             "incomplete": True, "reason": "cancelled_before_execution", "metrics": [],
         })
     suite_row = await repository.get_suite(run["suite_id"], run["suite_version"])
     if suite_row is None:
-        return await repository.finish_run(run_id, status="FAILED", result={
+        return await repository.finish_run(run_id, claim_token=token, status="FAILED", result={
             "incomplete": True, "reason": "published_suite_missing", "metrics": [],
         })
     suite = EvaluationSuite.model_validate(suite_row["suite"])
@@ -105,9 +120,9 @@ async def execute_run(repository: EvaluationRepository, run_id: str, *, environm
         if configured_repetitions != {run["manifest"]["repetitionCount"]}:
             raise ValueError("run manifest repetition count does not match the published suite")
         if run["execution_mode"] == "rule-contract":
-            report = run_rule_contract(
-                suite, fixtures, policy_version=run["manifest"]["policyVersion"],
-            )
+            report = await asyncio.to_thread(run_rule_contract,
+                suite, fixtures, policy_version=run["manifest"]["policyVersion"])
+            await asyncio.sleep(0)
         elif run["execution_mode"] == "workflow-safety":
             report = await run_workflow_safety(
                 environment=environment, suite=suite, fixtures=fixtures,
@@ -121,33 +136,26 @@ async def execute_run(repository: EvaluationRepository, run_id: str, *, environm
                 result=case.get('result',case.get('actual'))
                 if isinstance(result,dict):result['usage']=case['usage']
             if await repository.cancellation_requested(run_id):
-                return await repository.finish_run(run_id, status="CANCELLED", result={
+                return await repository.finish_run(run_id, claim_token=token, status="CANCELLED", result={
                     "incomplete": True, "reason": "cancelled_during_persistence", "metrics": [],
                 })
             scenario = next(item for item in suite.scenarios if item.id == case["scenarioId"])
             repetition = int(case.get("repetition", 1))
             output = case.get("result", case.get("actual"))
-            await repository.write_case(
-                run_id=run_id, scenario_id=case["scenarioId"], repetition=repetition,
-                status=case["status"], input_data={"fixture": scenario.fixture}, output=output,
-                duration_ms=case.get("durationMs"),
-            )
-            for index, assertion in enumerate(case.get("assertions", [])):
-                await repository.write_assertion(
-                    run_id=run_id, scenario_id=case["scenarioId"], repetition=repetition,
-                    index=index, assertion_type=assertion["type"], status=assertion["status"],
-                    expected=assertion.get("expected"), actual=assertion.get("actual"),
-                    diagnostic=assertion.get("diagnostic"),
-                )
+            await repository.persist_execution(run_id, token, case={
+                'scenarioId':case['scenarioId'], 'repetition':repetition,
+                'status':case['status'], 'input':{'fixture':scenario.fixture},
+                'result':output, 'durationMs':case.get('durationMs'),
+                'assertions':case.get('assertions',[])})
         metric_result = calculate_metrics(report)
-        return await repository.finish_run(run_id, status="COMPLETED", result={
+        return await repository.finish_run(run_id, claim_token=token, status="COMPLETED", result={
             **metric_result,
             "reportFingerprint": report.get("reportFingerprint"),
             "productionMutations": report.get("productionMutations"),
             "intendedCalls": report.get("intendedCalls", []),
         })
     except Exception as exc:
-        return await repository.finish_run(run_id, status="FAILED", result={
+        return await repository.finish_run(run_id, claim_token=token, status="FAILED", result={
             "incomplete": True,
             "reason": "runner_failure",
             "errorType": type(exc).__name__,
@@ -172,14 +180,15 @@ async def run_worker(*, once: bool | None = None):
     try:
         while True:
             await repository.recover_expired_leases()
+            claim_token = uuid4().hex
             run_id = await repository.claim_next_run(
-                worker_id=uuid4().hex, lease_seconds=settings.lease_seconds,
+                worker_id=claim_token, lease_seconds=settings.lease_seconds,
             )
             if run_id:
                 heartbeat.current_run = run_id
                 await heartbeat.beat()
                 try:
-                    await execute_run(repository, run_id, environment=os.environ)
+                    await execute_run(repository, run_id, claim_token=claim_token, environment=os.environ, lease_seconds=settings.lease_seconds)
                 finally:
                     heartbeat.current_run = None
                     await heartbeat.beat()

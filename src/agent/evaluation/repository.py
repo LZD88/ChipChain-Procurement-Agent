@@ -30,10 +30,7 @@ class EvaluationRepository:
         self.storage = storage
 
     async def _require_legacy_write(self, cur, run_id):
-        await cur.execute("SELECT execution_mode,finished_at FROM evaluation_runs WHERE run_id=%s FOR UPDATE", (run_id,))
-        row = await cur.fetchone()
-        if row and row["execution_mode"] in {"prompt-candidate", "experiment"}:
-            raise EvaluationConflictError("prompt-candidate writes require a live worker claim")
+        raise EvaluationConflictError("queued evidence writes require a live worker claim")
 
     async def publish(self, published: PublishedSuite, *, now=None) -> None:
         now = now or datetime.now(timezone.utc).replace(tzinfo=None)
@@ -110,76 +107,16 @@ class EvaluationRepository:
             )
             return list(await cur.fetchall())
 
-    async def write_case(self, *, run_id, scenario_id, repetition, status, input_data,
-                         output=None, diagnostic=None, duration_ms=None, now=None):
-        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-        terminal = status in {"PASSED", "FAILED", "TIMED_OUT", "SETUP_ERROR", "DEPENDENCY_ERROR", "CANCELLED"}
-        async with self.storage.cursor(transaction=True) as cur:
-            await self._require_legacy_write(cur, run_id)
-            await cur.execute(
-                "INSERT INTO evaluation_cases "
-                "(run_id,scenario_id,repetition,status,input_json,output_json,diagnostic_json,duration_ms,created_at,finished_at) "
-                "VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                "ON DUPLICATE KEY UPDATE status=VALUES(status),output_json=VALUES(output_json),"
-                "diagnostic_json=VALUES(diagnostic_json),duration_ms=VALUES(duration_ms),"
-                "finished_at=VALUES(finished_at)",
-                (run_id, scenario_id, repetition, status, _json(input_data),
-                 _json(output) if output is not None else None,
-                 _json(diagnostic) if diagnostic is not None else None,
-                 duration_ms, now, now if terminal else None),
-            )
+    async def write_case(self, **kwargs):
+        raise EvaluationConflictError("use atomic persist_execution with a live worker claim")
 
-    async def write_assertion(self, *, run_id, scenario_id, repetition, index,
-                              assertion_type, status, expected, actual, diagnostic=None):
-        async with self.storage.cursor(transaction=True) as cur:
-            await self._require_legacy_write(cur, run_id)
-            await cur.execute(
-                "INSERT INTO evaluation_assertion_results "
-                "(run_id,scenario_id,repetition,assertion_index,assertion_type,status,"
-                "expected_json,actual_json,diagnostic) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s) "
-                "ON DUPLICATE KEY UPDATE status=VALUES(status),actual_json=VALUES(actual_json),"
-                "diagnostic=VALUES(diagnostic)",
-                (run_id, scenario_id, repetition, index, assertion_type, status,
-                 _json(expected), _json(actual), diagnostic),
-            )
+    async def write_assertion(self, **kwargs):
+        raise EvaluationConflictError("use atomic persist_execution with a live worker claim")
 
-    async def finish_run(self, run_id: str, *, status: str, result=None, now=None):
-        if status not in {"COMPLETED", "FAILED", "PARTIAL", "CANCELLED", "TIMED_OUT"}:
-            raise ValueError("invalid evaluation terminal status")
-        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-        observation = None
-        async with self.storage.cursor(transaction=True) as cur:
-            await self._require_legacy_write(cur, run_id)
-            await cur.execute(
-                "SELECT execution_mode,manifest_json,started_at,created_at FROM evaluation_runs "
-                "WHERE run_id=%s AND finished_at IS NULL FOR UPDATE",
-                (run_id,),
-            )
-            active = await cur.fetchone()
-            if active is None:
-                return False
-            await cur.execute(
-                "UPDATE evaluation_runs SET status=%s,result_json=%s,finished_at=%s,"
-                "lease_owner=NULL,lease_expires_at=NULL WHERE run_id=%s AND finished_at IS NULL",
-                (status, _json(result) if result is not None else None, now, run_id),
-            )
-            updated = cur.rowcount == 1
-            if updated:
-                manifest = _decode(active["manifest_json"])
-                started = active.get("started_at") or active["created_at"]
-                observation = {
-                    "execution_mode": active["execution_mode"],
-                    "status": status,
-                    "environment": manifest["environment"],
-                    "duration_seconds": max(0.0, (now - started).total_seconds()),
-                }
-        if observation:
-            # Metrics are operational evidence, never a reason to roll back a finished run.
-            try:
-                observe_evaluation_run(**observation)
-            except (KeyError, TypeError, ValueError):
-                pass
-        return updated
+    async def finish_run(self, run_id, *, status, result=None, claim_token=None, now=None):
+        if not claim_token:
+            raise EvaluationConflictError("queued evidence writes require a live worker claim")
+        return await self.persist_execution(run_id, claim_token, status=status, report=result)
 
     async def request_cancel(self, run_id: str, *, now=None):
         now = now or datetime.now(timezone.utc).replace(tzinfo=None)
@@ -230,20 +167,23 @@ class EvaluationRepository:
         return {**row, "manifest": _decode(row["manifest_json"]), "result": _decode(row.get("result_json"))}
 
     async def get_report(self, run_id: str):
-        run = await self.get_run(run_id)
-        if run is None:
-            return None
-        async with self.storage.cursor() as cur:
+        async with self.storage.cursor(transaction=True) as cur:
+            await cur.execute("SELECT * FROM evaluation_runs WHERE run_id=%s FOR SHARE", (run_id,))
+            row = await cur.fetchone()
+            if row is None:
+                return None
+            run = {**row, "manifest": _decode(row["manifest_json"]), "result": _decode(row.get("result_json"))}
+            generation = run["execution_generation"]
             await cur.execute(
-                "SELECT * FROM evaluation_cases WHERE run_id=%s "
+                "SELECT * FROM evaluation_cases WHERE run_id=%s AND execution_generation=%s "
                 "ORDER BY scenario_id,repetition",
-                (run_id,),
+                (run_id, generation),
             )
             case_rows = list(await cur.fetchall())
             await cur.execute(
-                "SELECT * FROM evaluation_assertion_results WHERE run_id=%s "
+                "SELECT * FROM evaluation_assertion_results WHERE run_id=%s AND execution_generation=%s "
                 "ORDER BY scenario_id,repetition,assertion_index",
-                (run_id,),
+                (run_id, generation),
             )
             assertion_rows = list(await cur.fetchall())
         assertions: dict[tuple[str, int], list[dict]] = {}
@@ -277,6 +217,7 @@ class EvaluationRepository:
             "suiteVersion": run["suite_version"],
             "executionMode": run["execution_mode"],
             "status": run["status"],
+            **({"executionGeneration": generation} if generation else {}),
             "incomplete": run["status"] != "COMPLETED",
             "manifest": run["manifest"],
             "metrics": aggregate.get("metrics", []),
@@ -324,9 +265,11 @@ class EvaluationRepository:
     async def _claim_next_run(self, *, worker_id: str, lease_seconds: int = 60, now=None):
         if not worker_id or lease_seconds < 5 or lease_seconds > 3600:
             raise ValueError("invalid evaluation worker lease")
-        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-        lease_expires = now + timedelta(seconds=lease_seconds)
         async with self.storage.cursor(transaction=True) as cur:
+            if now is None:
+                await cur.execute("SELECT UTC_TIMESTAMP(6) AS stamp")
+                now = (await cur.fetchone())['stamp']
+            lease_expires = now + timedelta(seconds=lease_seconds)
             await cur.execute(
                 "SELECT run_id FROM evaluation_runs WHERE status='QUEUED' "
                 "AND cancel_requested_at IS NULL AND (execution_mode NOT IN ('prompt-candidate','experiment') OR NOT EXISTS "
@@ -338,16 +281,21 @@ class EvaluationRepository:
                 return None
             await cur.execute(
                 "UPDATE evaluation_runs SET status='RUNNING',lease_owner=%s,lease_expires_at=%s,"
-                "started_at=COALESCE(started_at,%s) WHERE run_id=%s AND status='QUEUED'",
+                "started_at=%s,execution_generation=execution_generation+1,finished_at=NULL WHERE run_id=%s AND status='QUEUED'",
                 (worker_id, lease_expires, now, row["run_id"]),
             )
             if cur.rowcount != 1:
                 return None
+            await cur.execute("INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) SELECT requested_by,'EXECUTION_CLAIM','EVALUATION_RUN',run_id,'SUCCESS',JSON_OBJECT('generation',execution_generation),UTC_TIMESTAMP(6) FROM evaluation_runs WHERE run_id=%s", (row["run_id"],))
             return row["run_id"]
 
     async def renew_lease(self, run_id: str, *, worker_id: str, lease_seconds: int = 60, now=None):
-        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+        if not worker_id or not 5 <= lease_seconds <= 3600:
+            raise ValueError('invalid evaluation worker lease')
         async with self.storage.cursor(transaction=True) as cur:
+            if now is None:
+                await cur.execute("SELECT UTC_TIMESTAMP(6) AS stamp")
+                now = (await cur.fetchone())['stamp']
             await cur.execute(
                 "UPDATE evaluation_runs SET lease_expires_at=%s WHERE run_id=%s "
                 "AND status='RUNNING' AND lease_owner=%s AND cancel_requested_at IS NULL AND lease_expires_at>%s",
@@ -355,26 +303,60 @@ class EvaluationRepository:
             )
             return cur.rowcount == 1
 
-    async def persist_candidate(self, run_id, claim_token, *, case=None, report=None, status=None):
-        """A claim fence covers every case and the terminal evidence transaction."""
-        from agent.prompt_releases.bundles import digest
+    async def persist_candidate(self, run_id, claim_token, **kwargs):
+        # Compatibility entry point; ownership is identical for every execution mode.
+        return await self.persist_execution(run_id, claim_token, **kwargs)
+
+    async def _require_complete(self, cur, active):
+        await cur.execute("SELECT suite_json FROM evaluation_suite_versions WHERE suite_id=%s AND version=%s", (active['suite_id'],active['suite_version']))
+        suite = _decode((await cur.fetchone())['suite_json'])
+        declared = _decode(active['manifest_json']).get('repetitionCount')
+        if any(s.get('repetitions',1)!=declared for s in suite['scenarios'] if s['executionMode']==active['execution_mode']):
+            raise EvaluationConflictError('manifest repetition count disagrees with execution suite')
+        expected = {(s['id'],r):s for s in suite['scenarios'] if s['executionMode']==active['execution_mode'] for r in range(1,s.get('repetitions',1)+1)}
+        await cur.execute("SELECT scenario_id,repetition,status FROM evaluation_cases WHERE run_id=%s AND execution_generation=%s", (active['run_id'],active['execution_generation']))
+        rows = list(await cur.fetchall())
+        if not expected or {(r['scenario_id'],r['repetition']) for r in rows} != set(expected) or any(r['status'] not in {'PASSED','FAILED','TIMED_OUT','SETUP_ERROR','DEPENDENCY_ERROR'} for r in rows):
+            raise EvaluationConflictError('current execution generation has incomplete cases')
+        await cur.execute("SELECT scenario_id,repetition,assertion_index,assertion_type,status,expected_json FROM evaluation_assertion_results WHERE run_id=%s AND execution_generation=%s", (active['run_id'],active['execution_generation']))
+        actual = {(r['scenario_id'],r['repetition'],r['assertion_index']):r for r in await cur.fetchall()}
+        wanted = {(sid,rep,i):a for (sid,rep),s in expected.items() for i,a in enumerate(s['assertions'])}
+        if set(actual)!=set(wanted) or any(actual[k]['assertion_type']!=a['type'] or _decode(actual[k]['expected_json'])!=a['expected'] or actual[k]['status'] not in {'PASSED','FAILED','ERROR','SKIPPED','NOT_EVALUATED'} for k,a in wanted.items()):
+            raise EvaluationConflictError('current execution generation has incomplete assertions')
+
+    async def persist_execution(self, run_id, claim_token, *, case=None, report=None, status=None):
+        """Atomically fence a case plus assertions, or freeze one complete generation."""
+        if not claim_token:
+            raise EvaluationConflictError('worker claim required')
+        if status is not None and status not in {'COMPLETED','FAILED','PARTIAL','CANCELLED','TIMED_OUT'}:
+            raise ValueError('invalid evaluation terminal status')
+        observation = None
         async with self.storage.cursor(transaction=True) as cur:
-            await cur.execute("SELECT run_id,cancel_requested_at FROM evaluation_runs WHERE run_id=%s AND execution_mode IN ('prompt-candidate','experiment') AND status='RUNNING' AND lease_owner=%s AND lease_expires_at>UTC_TIMESTAMP(6) FOR UPDATE", (run_id, claim_token))
+            await cur.execute("SELECT * FROM evaluation_runs WHERE run_id=%s AND status='RUNNING' AND finished_at IS NULL AND lease_owner=%s AND lease_expires_at>UTC_TIMESTAMP(6) FOR UPDATE", (run_id,claim_token))
             active = await cur.fetchone()
             if not active:
-                raise EvaluationConflictError("worker claim expired or evidence already frozen")
-            if active["cancel_requested_at"] is not None:
-                status, report, case = "CANCELLED", {"incomplete": True, "reason": "cancelled"}, None
+                raise EvaluationConflictError('worker claim expired or evidence already frozen')
+            generation = active['execution_generation']
+            if active['cancel_requested_at'] is not None:
+                status,report,case = 'CANCELLED',{'incomplete':True,'reason':'cancelled'},None
             if case:
-                await cur.execute("INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,duration_ms,created_at,finished_at) VALUES(%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE status=VALUES(status),output_json=VALUES(output_json),duration_ms=VALUES(duration_ms),finished_at=VALUES(finished_at)",
-                    (run_id, case["scenarioId"], case["repetition"], case["status"], _json(case.get("input", {"fixture": case["scenarioId"]})), _json(case.get("result")), case.get("durationMs")))
-                await cur.execute("DELETE FROM evaluation_assertion_results WHERE run_id=%s AND scenario_id=%s AND repetition=%s", (run_id, case["scenarioId"], case["repetition"]))
-                for index, assertion in enumerate(case.get("assertions", [])):
-                    await cur.execute("INSERT INTO evaluation_assertion_results(run_id,scenario_id,repetition,assertion_index,assertion_type,status,expected_json,actual_json,diagnostic) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s)",
-                        (run_id, case["scenarioId"], case["repetition"], index, assertion["type"], assertion["status"], _json(assertion.get("expected")), _json(assertion.get("actual")), assertion.get("diagnostic")))
+                await cur.execute("INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,diagnostic_json,duration_ms,created_at,finished_at,execution_generation) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),%s) ON DUPLICATE KEY UPDATE status=VALUES(status),input_json=VALUES(input_json),output_json=VALUES(output_json),diagnostic_json=VALUES(diagnostic_json),duration_ms=VALUES(duration_ms),finished_at=VALUES(finished_at),execution_generation=VALUES(execution_generation)",
+                    (run_id,case['scenarioId'],case.get('repetition',1),case['status'],_json(case.get('input',{'fixture':case['scenarioId']})),_json(case.get('result')),_json(case.get('diagnostic')),case.get('durationMs'),generation))
+                await cur.execute("DELETE FROM evaluation_assertion_results WHERE run_id=%s AND scenario_id=%s AND repetition=%s", (run_id,case['scenarioId'],case.get('repetition',1)))
+                for i,a in enumerate(case.get('assertions',[])):
+                    await cur.execute("INSERT INTO evaluation_assertion_results(run_id,scenario_id,repetition,assertion_index,assertion_type,status,expected_json,actual_json,diagnostic,execution_generation) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)",
+                        (run_id,case['scenarioId'],case.get('repetition',1),i,a['type'],a['status'],_json(a.get('expected')),_json(a.get('actual')),a.get('diagnostic'),generation))
             if status:
-                await cur.execute("UPDATE evaluation_runs SET status=%s,result_json=%s,finished_at=UTC_TIMESTAMP(6),lease_owner=NULL,lease_expires_at=NULL WHERE run_id=%s", (status, _json(report or {}), run_id))
-            return status != "CANCELLED"
+                if status=='COMPLETED':
+                    await self._require_complete(cur,active)
+                await cur.execute("UPDATE evaluation_runs SET status=%s,result_json=%s,finished_at=UTC_TIMESTAMP(6),lease_owner=NULL,lease_expires_at=NULL WHERE run_id=%s",(status,_json(report or {}),run_id))
+                await cur.execute("SELECT UTC_TIMESTAMP(6) AS stamp")
+                stamp=(await cur.fetchone())['stamp']
+                observation={'execution_mode':active['execution_mode'],'status':status,'environment':_decode(active['manifest_json'])['environment'],'duration_seconds':max(0,(stamp-(active['started_at'] or active['created_at'])).total_seconds())}
+        if observation:
+            try: observe_evaluation_run(**observation)
+            except (KeyError,TypeError,ValueError): pass
+        return status!='CANCELLED'
 
     async def recover_expired_leases(self, *, now=None, limit: int = 100):
         now = now or datetime.now(timezone.utc).replace(tzinfo=None)
@@ -395,6 +377,7 @@ class EvaluationRepository:
                     "WHERE run_id=%s AND status='RUNNING' AND lease_expires_at<%s",
                     (now, run_id, now),
                 )
+                await cur.execute("INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) SELECT requested_by,'EXECUTION_RECOVER','EVALUATION_RUN',run_id,'INCOMPLETE',JSON_OBJECT('generation',execution_generation,'reason','worker_lease_expired'),UTC_TIMESTAMP(6) FROM evaluation_runs WHERE run_id=%s", (run_id,))
             return ids
 
     async def cancellation_requested(self, run_id: str, *, worker_id: str | None = None) -> bool:

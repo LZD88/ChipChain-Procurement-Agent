@@ -10,7 +10,12 @@ from agent.evaluation.prompt_candidate_runner import run_prompt_candidate
 from agent.evaluation.workflow_runner import assert_isolated_environment
 
 
-async def execute_candidate(repository, run, *, lease_seconds=120, environment=None):
+async def execute_candidate(repository, run, *, lease_seconds=120, environment=None, controlled=False):
+    if not controlled:
+        from agent.evaluation.execution_control import controlled_execution
+        return await controlled_execution(repository, run,
+            lambda: execute_candidate(repository, run, lease_seconds=lease_seconds, environment=environment, controlled=True),
+            lease_seconds=lease_seconds)
     environment = os.environ if environment is None else environment
     token, run_id = run.get("lease_owner"), run["run_id"]
     if not token:
@@ -84,21 +89,10 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
                 metric["unit"] = manifest["priceCurrency"]
         report.pop("cases", None)
         return await repository.persist_candidate(run_id, token, status="COMPLETED", report=report)
-    async def heartbeat():
-        try:
-            while True:
-                await asyncio.sleep(min(2 if run["execution_mode"] == "experiment" else 30, lease_seconds / 3))
-                if not await repository.renew_lease(run_id, worker_id=token, lease_seconds=lease_seconds):
-                    task.cancel()
-                    return
-        except Exception:
-            task.cancel()
-    task = asyncio.create_task(execute())
-    pulse = asyncio.create_task(heartbeat())
     try:
-        return await task
+        return await execute()
     except asyncio.CancelledError:
-        return await finish("CANCELLED", {"incomplete": True, "reason": "cancelled_or_claim_lost"})
+        raise
     except Exception as exc:
         from agent.evaluation.prompt_candidate_runner import EvaluationBudgetExceeded
         from agent.evaluation.metrics import calculate_metrics
@@ -106,6 +100,3 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
         return await finish("FAILED", {
             "incomplete": True, "reason": "budget_exceeded" if isinstance(exc, EvaluationBudgetExceeded) else "timeout" if isinstance(exc, TimeoutError) else "candidate_runner_failure",
             "errorType": type(exc).__name__, "metrics": calculate_metrics(partial)["metrics"]})
-    finally:
-        pulse.cancel()
-        await asyncio.gather(pulse, return_exceptions=True)

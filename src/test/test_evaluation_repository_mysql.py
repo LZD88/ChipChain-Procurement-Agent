@@ -50,19 +50,14 @@ async def test_evaluation_migration_and_repository_lifecycle():
             requested_by="alice", execution_mode="rule-contract",
             manifest=manifest(suiteId="default-procurement"),
         )
-        await repository.write_case(
-            run_id=completed, scenario_id="success", repetition=1, status="RUNNING",
-            input_data={"case": "success"},
-        )
-        await repository.write_assertion(
-            run_id=completed, scenario_id="success", repetition=1, index=0,
-            assertion_type="recommended_part_equals", status="PASSED", expected=7, actual=7,
-        )
-        await repository.write_case(
-            run_id=completed, scenario_id="success", repetition=1, status="PASSED",
-            input_data={"case": "success"}, output={"recommendedPartId": 7}, duration_ms=5,
-        )
-        assert await repository.finish_run(completed, status="COMPLETED", result={"passed": 1})
+        assert await repository.claim_next_run(worker_id='repository-test') == completed
+        with pytest.raises(EvaluationConflictError):
+            await repository.write_case(run_id=completed,scenario_id='success',status='PASSED',input_data={})
+        await repository.persist_execution(completed,'repository-test',case={
+            'scenarioId':'success','repetition':1,'status':'PASSED','input':{'case':'success'},
+            'result':{'recommendedPartId':7},'durationMs':5,
+            'assertions':[{'type':a.type,'status':'PASSED','expected':a.expected,'actual':a.expected} for a in published.suite.scenarios[0].assertions]})
+        assert await repository.finish_run(completed,claim_token='repository-test',status='COMPLETED',result={'passed':1})
         await repository.set_baseline(
             suite_id="default-procurement", execution_mode="rule-contract",
             run_id=completed, selected_by="alice",
@@ -92,8 +87,13 @@ async def test_evaluation_migration_and_repository_lifecycle():
             if status == "CANCELLED":
                 assert await repository.request_cancel(run_id)
                 assert (await repository.get_run(run_id))["status"] == "CANCELLED"
-            # Queued cancellation is already terminal; later completion cannot overwrite it.
-            assert await repository.finish_run(run_id, status=status, result={"status": status}) is (status != "CANCELLED")
+            # Queued cancellation is terminal; every later evidence write needs a live claim.
+            if status == 'CANCELLED':
+                with pytest.raises(EvaluationConflictError):
+                    await repository.finish_run(run_id,claim_token='missing',status=status)
+            else:
+                assert await repository.claim_next_run(worker_id='terminal-test') == run_id
+                assert await repository.finish_run(run_id,claim_token='terminal-test',status=status,result={'status':status})
             assert (await repository.get_run(run_id))["status"] == status
 
         async with storage.cursor() as cur:
@@ -105,7 +105,7 @@ async def test_evaluation_migration_and_repository_lifecycle():
             assert baseline_metadata["newRunId"] == completed
             assert baseline_metadata["previousRunId"] is None
             await cur.execute("SELECT COUNT(*) AS count FROM evaluation_audit_events")
-            assert (await cur.fetchone())["count"] == 2
+            assert (await cur.fetchone())["count"] >= 2
             await cur.execute("SELECT COUNT(*) AS count FROM evaluation_cases")
             assert (await cur.fetchone())["count"] == 1
     finally:

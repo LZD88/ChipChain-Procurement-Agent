@@ -28,7 +28,7 @@ async def test_capture_actual_rule_failure_then_replay_after_fix(prompt_db):
     def broken_rule(**kwargs):
         return {**original_policy.evaluator(**kwargs), "recommendedPartId": 999}
     with patch.object(rule_runner, "get_policy", return_value=replace(original_policy, evaluator=broken_rule)):
-        await execute_run(repo, queued["runId"], environment={})
+        await execute_run(repo, queued["runId"], claim_token="rule-test", environment={})
     report = await repo.get_report(queued["runId"])
     assert report["cases"][0]["status"] == "FAILED"
     request = CaptureRequest(runId=queued["runId"], scenarioId="successful-recommendation", title="Wrong recommendation")
@@ -44,7 +44,7 @@ async def test_capture_actual_rule_failure_then_replay_after_fix(prompt_db):
     assert await wb.replay(failure["failureId"], Variant(), "alice",idempotency_key='failure-replay') == replay
     assert (await wb.failures())[0]["state"] == "REPLAYING"
     assert await repo.claim_next_run(worker_id="fixed-rule-test") == replay["runId"]
-    await execute_run(repo, replay["runId"], environment={})
+    await execute_run(repo, replay["runId"], claim_token="fixed-rule-test", environment={})
     assert await wb.replay(failure["failureId"], Variant(), "alice",idempotency_key='failure-replay') == replay
     assert (await wb.failures())[0]["state"] == "RESOLVED"
     assert (await wb.failures())[0]['triage']['status']=='READY_FOR_VERIFICATION'

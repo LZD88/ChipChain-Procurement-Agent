@@ -89,7 +89,7 @@ async def test_annotation_api_permissions_conflicts_and_export_integrity(prompt_
  from agent.evaluation.worker import execute_run
  await PromptReleaseService(prompt_db).initialize('alice')
  wb=Workbench(prompt_db);created=await wb.create_task(TaskRequest(suiteId='default-procurement',executionMode='rule-contract',scenarioIds=['successful-recommendation']),'alice')
- run=created['runId'];await wb.repository.claim_next_run(worker_id='test');await execute_run(wb.repository,run,environment={})
+ run=created['runId'];await wb.repository.claim_next_run(worker_id='test');await execute_run(wb.repository,run,claim_token='test',environment={})
  monkeypatch.setattr(evaluations,'mysql_storage',prompt_db)
  app=FastAPI();app.include_router(evaluations.router,prefix='/api');app.dependency_overrides[require_user]=lambda:'alice'
  path=f'/api/evaluations/runs/{run}/cases/successful-recommendation/1/review'

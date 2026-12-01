@@ -10,7 +10,7 @@ class FakeRepository:
         repetitions = 3 if mode == "workflow-safety" else 1
         self.run = {
             "run_id": "run-1", "suite_id": suite.suiteId, "suite_version": 1,
-            "execution_mode": mode, "status": "RUNNING",
+            "execution_mode": mode, "status": "RUNNING", "lease_owner": "test-claim",
             "manifest": {
                 "policyVersion": "supplier-score-v1",
                 "repetitionCount": repetitions,
@@ -30,22 +30,27 @@ class FakeRepository:
     async def cancellation_requested(self, _run_id):
         return False
 
-    async def write_case(self, **kwargs):
-        self.cases.append(kwargs)
-
-    async def write_assertion(self, **kwargs):
-        self.assertions.append(kwargs)
-
-    async def finish_run(self, run_id, *, status, result):
-        self.finished = {"run_id": run_id, "status": status, "result": result}
+    async def renew_lease(self, run_id, **kwargs):
         return True
+
+    async def persist_execution(self, run_id, token, *, case=None, status=None, report=None):
+        assert token == 'test-claim'
+        if case:
+            self.cases.append(case)
+            self.assertions.extend(case.get('assertions', []))
+        if status:
+            self.finished = {'run_id':run_id, 'status':status, 'result':report}
+        return status != 'CANCELLED'
+
+    async def finish_run(self, run_id, *, status, result, claim_token=None):
+        return await self.persist_execution(run_id, claim_token, status=status, report=result)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("mode,expected_cases", [("rule-contract", 6), ("workflow-safety", 12)])
 async def test_worker_executes_isolated_runner_and_persists_incrementally(mode, expected_cases):
     repository = FakeRepository(mode)
-    assert await execute_run(repository, "run-1", environment={}) is True
+    assert await execute_run(repository, "run-1", claim_token="test-claim", environment={}) is True
     assert len(repository.cases) == expected_cases
     assert repository.assertions
     assert repository.finished["status"] == "COMPLETED"
@@ -59,7 +64,7 @@ async def test_worker_executes_isolated_runner_and_persists_incrementally(mode, 
 async def test_worker_rejects_manifest_repetition_mismatch():
     repository = FakeRepository("workflow-safety")
     repository.run["manifest"]["repetitionCount"] = 2
-    assert await execute_run(repository, "run-1", environment={}) is True
+    assert await execute_run(repository, "run-1", claim_token="test-claim", environment={}) is True
     assert repository.cases == []
     assert repository.finished["status"] == "FAILED"
     assert repository.finished["result"]["reason"] == "runner_failure"
