@@ -330,6 +330,7 @@ async def get_session_messages(thread_id: str, user_id: str = Depends(require_th
                 id=item["id"],
                 role=item["role"],
                 content=item.get("content", ""),
+                requestId=item.get('requestId'),
                 created_at=item.get("created_at", datetime.now()),
                 tool_calls=item.get("tool_calls"),
                 tool_call_id=item.get("tool_call_id"),

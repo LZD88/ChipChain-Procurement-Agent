@@ -36,6 +36,7 @@
             :message="message"
             :is-streaming="isStreamingForMessage(message)"
             :processing-status="processingStatus"
+            @feedback="value => emit('feedback', value)"
           />
         </template>
       </div>
@@ -48,7 +49,7 @@ import { ref, computed, watch, nextTick, onMounted, onBeforeUnmount } from 'vue'
 import MessageItem from './MessageItem.vue'
 import { groupReplyTurns } from '../utils/toolCalls.js'
 
-const emit = defineEmits(['suggest'])
+const emit = defineEmits(['suggest', 'feedback'])
 const waitSeconds = ref(0)
 let waitingTimer
 onBeforeUnmount(() => clearInterval(waitingTimer))

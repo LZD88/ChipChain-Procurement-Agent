@@ -104,8 +104,8 @@ export function createConversations({ streamChat, resumeChat, getMessages, onSes
       onToken(content, source = 'main') {
         state.processingStatus = '正在生成采购建议…'
         const last = state.messages.at(-1)
-        if (last?.role === 'assistant' && last.source === source) last.content += content
-        else state.messages.push({ id: id('assistant'), role: 'assistant', content, source })
+        if (last?.role === 'assistant' && last.source === source && last.requestId === state.requestId) last.content += content
+        else state.messages.push({ id: id('assistant'), role: 'assistant', content, source, requestId: state.requestId })
       },
       ...createToolCallbacks(() => state.messages),
       onInterrupt(data) {

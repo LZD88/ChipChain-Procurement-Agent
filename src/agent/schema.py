@@ -38,6 +38,7 @@ class Message(BaseModel):
     id: str = Field(..., description="消息唯一标识")
     role: str = Field(..., description="消息角色: user/assistant/tool")
     content: str = Field("", description="消息内容")
+    requestId: Optional[str] = Field(None, description="服务端记录的请求关联；旧历史可能没有")
     created_at: datetime = Field(default_factory=datetime.now, description="创建时间")
     tool_calls: Optional[List[Dict[str, Any]]] = Field(None, description="工具调用信息")
     tool_call_id: Optional[str] = Field(None, description="工具调用 ID")

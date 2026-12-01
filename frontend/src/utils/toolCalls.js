@@ -7,6 +7,7 @@ export function groupReplyTurns(messages, showToolCalls = true, streaming = fals
   const result = []
   let parts = []
   let replyId = 'reply-initial'
+  let question = ''
   const flush = (pending = false) => {
     if (!parts.length && !pending) return
     const grouped = groupChatMessages(parts)
@@ -14,6 +15,7 @@ export function groupReplyTurns(messages, showToolCalls = true, streaming = fals
       part.role === 'assistant' && (!part.source || part.source === 'main') && part.content?.trim())
     const tools = grouped.flatMap(part => part.role === 'tool-group' ? part.tools : [])
     result.push({ id: replyId, role: 'assistant', source: 'main', content: answer?.content || '',
+      requestId: answer?.requestId, question,
       steps: showToolCalls ? grouped.filter(part => part !== answer) : [],
       toolCount: tools.length, images: [...new Set(tools.flatMap(getToolImages))] })
     parts = []
@@ -23,6 +25,7 @@ export function groupReplyTurns(messages, showToolCalls = true, streaming = fals
       flush()
       result.push(message)
       replyId = `reply-${message.id || index}`
+      question = message.content || ''
     } else if (['assistant', 'tool'].includes(message.role)) {
       parts.push(message)
     }

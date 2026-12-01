@@ -497,7 +497,8 @@ async def stream_chat_response(
 
         def _last_display_is_assistant():
             return (display_messages and
-                    display_messages[-1]["role"] == "assistant")
+                    display_messages[-1]["role"] == "assistant" and
+                    (not diagnostic or display_messages[-1].get('requestId') == diagnostic.request_id))
 
         write_debug_log(debug_log, "STREAM_START", {
             "message": message,
@@ -849,6 +850,7 @@ async def stream_chat_response(
                         "id": f"assistant-{uuid.uuid4()}",
                         "role": "assistant",
                         "content": content_text,
+                        "requestId": diagnostic.request_id if diagnostic else None,
                         "source": source
                     })
 

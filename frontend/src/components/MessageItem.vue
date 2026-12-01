@@ -46,6 +46,7 @@
         <p v-if="!message.content" class="reply-status" :class="{ active: isStreaming }" role="status">{{ isStreaming ? processingStatus : '本轮暂无文字答复，可展开查看执行过程。' }}</p>
         <span v-if="isStreaming && message.content" class="typing-cursor">▋</span>
         <ChartPreview v-for="image in message.images || []" :key="image" :source="image" title="分析图表" />
+        <button v-if="message.requestId && message.content && !isStreaming" class="answer-feedback" type="button" @click="$emit('feedback', { requestId: message.requestId, question: message.question || '', answer: message.content })">回答有问题？反馈与证据</button>
       </div>
     </div>
   </div>
@@ -57,6 +58,7 @@ import MarkdownRenderer from './MarkdownRenderer.vue'
 import ToolCallPanel from './ToolCallPanel.vue'
 import ChartPreview from './ChartPreview.vue'
 import { getSourceName } from '../utils/messageSources.js'
+defineEmits(['feedback'])
 
 defineProps({
   message: { type: Object, required: true },
@@ -97,6 +99,7 @@ function getAvatarClass(source) {
 </script>
 
 <style scoped>
+.answer-feedback{margin-top:14px;padding:7px 10px;border:1px solid #c6ded6;border-radius:7px;background:#f1f8f5;color:#136c57;font-size:12px;cursor:pointer}
 .response-process { margin: 0 0 14px; border: 1px solid var(--color-border); border-radius: 10px; background: var(--color-bg-secondary); }
 .response-process > summary { cursor: pointer; padding: 11px 14px; color: var(--color-text-secondary); font-size: 12px; }
 .response-process > summary:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }

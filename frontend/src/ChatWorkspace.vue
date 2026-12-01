@@ -69,6 +69,7 @@
         <div class="workspace-title"><span v-if="activeProject" class="workspace-project">{{ activeProject.name }}<span aria-hidden="true">/</span></span><strong :title="activeSession?.title || '新会话'">{{ activeSession?.title || '新会话' }}</strong></div>
         <button class="workspace-icon-button header-new-chat" type="button" aria-label="新建会话" title="新建会话" @click="handleNewChat"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5H6a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2v-7M16 3h5v5M11 13 21 3"/></svg></button>
         <button class="evidence-button" type="button" @click="openEvidence">决策证据</button>
+        <button v-if="currentConversation.requestId && !isStreaming && !isResuming" class="evidence-button" type="button" @click="openFeedback">回答反馈与证据</button>
         <a v-if="currentConversation.requestId" class="evidence-button" :href="`http://${locationHost}:3002/#overview?requestId=${encodeURIComponent(currentConversation.requestId)}`" target="_blank" rel="noopener">本次处理详情 ↗</a>
         <span v-if="currentConversation.promptVersion" style="font-size:12px;color:#16866d;max-width:180px;overflow-wrap:anywhere" :title="`请求 ${currentConversation.promptVersion.request_id} · 修订 ${currentConversation.promptVersion.release_revision}`">{{ interruptData ? '审批版本' : '执行版本' }}：{{ currentConversation.promptVersion.version || '直接回复' }}</span>
       </header>
@@ -82,6 +83,7 @@
         :show-tool-calls="showToolCalls"
         :project-name="activeProject?.name || ''"
         @suggest="handleSend"
+        @feedback="value => feedbackContext = value"
       />
 
       <!-- ★ 人工介入中断横幅（数据补充 / HITL 审批） -->
@@ -108,6 +110,7 @@
       />
     </main>
     <DecisionEvidencePanel v-if="evidenceDecisionId" :decision-id="evidenceDecisionId" @close="evidenceDecisionId = ''" />
+    <FeedbackPanel v-if="feedbackContext" :key="feedbackContext.requestId" :context="feedbackContext" @close="feedbackContext = null" @decision="id => { evidenceDecisionId = id; feedbackContext = null }" />
   </div>
 </template>
 
@@ -119,6 +122,8 @@ import ChatArea from './components/ChatArea.vue'
 import InputArea from './components/InputArea.vue'
 import InterruptBanner from './components/InterruptBanner.vue'
 import DecisionEvidencePanel from './components/DecisionEvidencePanel.vue'
+import FeedbackPanel from './components/FeedbackPanel.vue'
+import { feedbackQuote } from './api/feedback.js'
 import { streamChat, resumeChat } from './api/chat.js'
 import {
   getSessions, getMessages, deleteSession, updateSession, getProjects, createProject, updateProject, deleteProject
@@ -147,6 +152,8 @@ const projects = ref([])
 const pendingProjectId = ref(null)
 const inputAreaRef = ref(null)
 const evidenceDecisionId = ref('')
+const feedbackContext = ref(null)
+function openFeedback() { feedbackContext.value = feedbackQuote(messages.value, currentConversation.value.requestId) }
 function openEvidence() {
   const decisionId = window.prompt('输入要查看的决策 ID')?.trim()
   if (decisionId) evidenceDecisionId.value = decisionId
