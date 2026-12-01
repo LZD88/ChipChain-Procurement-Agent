@@ -1,0 +1,75 @@
+name: Agent quality checks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: agent-quality-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build
+  isolated-mysql:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-disposable-password
+          MYSQL_ROOT_HOST: '%'
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h localhost -pci-disposable-password"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    env:
+      MYSQL_HOST: 127.0.0.1
+      MYSQL_PORT: '3306'
+      MYSQL_USER: root
+      MYSQL_PASSWORD: ci-disposable-password
+      MYSQL_DATABASE: agent_ci
+      PYTHONPATH: src
+      DEEPSEEK_API_KEY: ci-placeholder-no-network
+      DEEPSEEK_BASE_URL: http://127.0.0.1:9/v1
+      INPUT_GUARD_ENABLED: 'false'
+      NACOS_ENABLED: 'false'
+      LANGFUSE_ENABLED: 'false'
+      LLM_GATEWAY_ENABLED: 'false'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt pytest pytest-asyncio pytest-subtests
+      - run: python -m compileall -q src
+      - name: Fixed scenarios, permissions, transactions and quality-loop regressions
+        run: >-
+          python -m pytest -q
+          src/test/test_execution_integrity.py src/test/test_evaluation_worker.py
+          src/test/test_evaluation_repository_mysql.py src/test/test_evaluation_end_to_end_mysql.py
+          src/test/test_queue_metrics.py src/test/test_quality_loop.py src/test/test_workbench_analysis.py
+          src/test/test_investigation_filters.py src/test/test_request_diagnostics.py
+          src/test/test_usage_accounting.py src/test/test_evaluation_api_cli.py
+          src/test/test_evaluation_workbench.py src/test/test_evaluation_operations.py
+          src/test/test_evaluation_queue_mysql.py src/test/test_evaluation_metrics.py
+          src/test/test_evaluation_comparison.py src/test/test_prompt_execution.py
+          src/test/test_prompt_lifecycle.py src/test/test_request_routing.py
+          src/test/test_request_classifier.py src/test/test_agent_preparation.py

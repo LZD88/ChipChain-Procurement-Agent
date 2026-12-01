@@ -87,6 +87,8 @@ Web 启动器使用后端 8090、前端 3000。独立的命令行交互入口为
 `python src/test/agent_test.py`。MCP 工具的真实业务集成测试统一保留在
 `tests/test_all_tools.py`，需要手动运行。已移除引用不存在 graph 对象的旧 LangGraph CLI 配置。
 
+前端端口可通过 `FRONTEND_PORT` 调整，端口被其他项目占用时不会结束其进程。中心原生服务可用 `ASSISTANT_URL` 或相同的 `FRONTEND_PORT` 更新跨应用入口。本轮反馈、套件治理、评分校准及迁移说明见 [质量闭环](docs/quality-loop.md)。
+
 控制台默认输出启动摘要、沙箱生命周期和异常；在 `.env` 中设置 `LOG_LEVEL=DEBUG`
 可查看 MCP 加载、沙箱命令执行和文件同步细节。第三方库默认仅输出警告和错误。
 Web 和 CLI 使用同一份日志配置；`APP_ENV=production` 时同时追加写入 `erp_agent.log`。
@@ -353,3 +355,5 @@ python -B tests/test_mysql_integration.py
 ## 配置与调用追踪
 
 Nacos 模型参数热更新、Langfuse 主/子 Agent 调用与评测追踪的入口、VM 启动和数据位置见 [Nacos 与 Langfuse 接入说明](docs/nacos-langfuse.md)。提示词继续通过项目的版本、评测、灰度和回滚流程发布。
+
+评测任务升级、租约恢复与结果冻结见 [评测执行说明](docs/evaluation-execution.md)。
