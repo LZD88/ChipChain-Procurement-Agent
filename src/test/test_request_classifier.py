@@ -13,7 +13,7 @@ from agent import request_classifier as classifier
 from agent.request_routing import route_request
 from api_view.api import chat
 from api_view.agent_loader import AgentLoader
-from test.test_request_routing import CallingModel, config, make_precomputed
+from test_request_routing import CallingModel, config, make_precomputed
 from agent.lightweight_agent import create_lightweight_agent
 
 
