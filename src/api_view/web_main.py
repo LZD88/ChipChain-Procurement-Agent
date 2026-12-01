@@ -39,10 +39,14 @@ async def lifespan(app: FastAPI):
     from agent.diagnostics import DiagnosticStore
     app.state.diagnostic_store = DiagnosticStore(mysql_storage)
     app.state.diagnostic_store.start()
+    from api_view.queue_metrics import QueueMetrics
+    app.state.queue_metrics = QueueMetrics(mysql_storage)
+    app.state.queue_metrics.start()
     logger.info("采购助手就绪，初始化耗时 %.1f 秒", perf_counter() - started)
     try:
         yield
     finally:
+        await app.state.queue_metrics.close()
         await app.state.diagnostic_store.close()
         await platform_integrations.stop()
         await agent_loader.shutdown()
