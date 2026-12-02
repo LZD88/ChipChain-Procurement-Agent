@@ -40,6 +40,8 @@ EVALUATION_PRICE_CURRENCY=CNY
 
 ## 数据与运行
 
+`GET /api/evaluations/trends` 使用现有评测查看权限，可按 `suite_id` 筛选，默认取最近 20 次已完成运行，上限 30 次。读取同代次样本的状态、冻结运行清单和指标，不读取原输入、输出或断言内容。每个趋势段要求套件、测试数据、执行模式与环境、运行器、场景和重复采样一致，模型、代码、技能和提示词版本保留为点的来源。主执行费用只有用量与单价覆盖完整时才展示，价格指纹、费用范围、币种变化会断开费用线。此页面用于回顾质量，与发布审批分别使用已有的证据和规则。
+
 MySQL `agent_db`：复用 evaluation_suite_versions、evaluation_runs、evaluation_cases、evaluation_assertion_results、evaluation_baselines、evaluation_audit_events；新增 evaluation_failures、evaluation_failure_replays 和 evaluation_online_failures。应用初始化按缺失表建表，不清理已有数据。Worker 继续仅具有评测结果写权限，不能改发布状态或生产订单。
 
 Windows 原生启动应用和评测 worker；OpenSandbox 由 start_web.py 管理指定虚拟机。无需 Docker Desktop。serve.py 仅为明确列出的评测路径转发写请求，保留会话、请求头、64 KiB 限制及服务端鉴权。Nginx 参考部署也更新了相同操作入口。

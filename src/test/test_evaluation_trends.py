@@ -1,0 +1,78 @@
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
+
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+import pytest
+
+from agent.evaluation.repository import EvaluationRepository
+from agent.evaluation.trends import read_trend
+from agent.evaluation.schemas import EvaluationSuite, publish_suite
+from api_view.api import evaluations
+from api_view.auth import require_user
+from test_evaluation_manifest import manifest
+from test_evaluation_schema import payload
+from test_prompt_repository_mysql import prompt_db
+
+
+@pytest.mark.asyncio
+async def test_frozen_trend_filters_samples_and_splits_fixture_and_cost(prompt_db, monkeypatch):
+    repo = EvaluationRepository(prompt_db)
+    suite = publish_suite(EvaluationSuite.model_validate(payload()), version=1)
+    await repo.publish(suite)
+    reference = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(minutes=10)
+    run_ids = []
+    for index in range(5):
+        run_id = str(uuid4())
+        run_ids.append(run_id)
+        await repo.create_run(
+            run_id=run_id, suite_id=suite.suite.suiteId, suite_version=1, requested_by="alice",
+            execution_mode="rule-contract", now=reference+timedelta(seconds=index),
+            manifest=manifest(
+                suiteId=suite.suite.suiteId, suiteFingerprint=suite.contentFingerprint,
+                fixtureFingerprint=("b" if index < 3 else "f") * 64, codeRevision=f"v{index}",
+            ),
+        )
+        assert await repo.claim_next_run(worker_id="trend-worker") == run_id
+        outcome = "PASSED" if index in {2, 4} else "FAILED"
+        await repo.persist_execution(run_id, "trend-worker", case={
+            "scenarioId": "success", "repetition": 1, "status": outcome,
+            "assertions": [{"type": "recommended_part_equals", "status": outcome, "expected": 7, "actual": 7}],
+            "durationMs": 20 + index,
+        })
+        latency = {"name": "latency_distribution", "value": {"p95": 20+index},
+                   "denominator": 1, "excluded": 0, "unit": "milliseconds"}
+        cost = {"name": "estimated_model_cost", "value": 0.2, "denominator": 1,
+                "accounting": {"accountingVersion": "invocation-v2", "accountingScopes": ["agent-only"],
+                               "priceFingerprints": ["p1" if index < 2 else "p2"],
+                               "collectedSamples": 1, "currency": "CNY",
+                               "costState": "partial" if index == 1 else "complete"}}
+        finished = await repo.finish_run(run_id, claim_token="trend-worker",
+                                         status="CANCELLED" if index == 4 else "COMPLETED",
+                                         result={"metrics": [latency, cost]})
+        assert finished is (index != 4)
+    data = await read_trend(prompt_db, suite_id=suite.suite.suiteId)
+    compatible, changed = data["series"]
+    assert [point["runId"] for point in compatible["points"]] == run_ids[:3]
+    assert [point["passedCount"] for point in compatible["points"]] == [0, 0, 1]
+    assert [point["p95Ms"] for point in compatible["points"]] == [20, 21, 22]
+    assert compatible["points"][1]["cost"] is None
+    assert not compatible["points"][2]["costConnects"]
+    assert compatible["repeatedFailures"] == [{"scenarioId": "success", "failedRuns": 2}]
+    assert changed["breakReasons"] == ["测试数据已变化"]
+    assert [point["runId"] for point in changed["points"]] == [run_ids[3]]
+    assert (await read_trend(prompt_db, limit=1))["hasMore"] is True
+
+    app = FastAPI()
+    app.include_router(evaluations.router, prefix="/api")
+    app.dependency_overrides[require_user] = lambda: "alice"
+    monkeypatch.setattr(evaluations, "mysql_storage", prompt_db)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        url = "/api/evaluations/trends"
+        assert (await client.get(url)).status_code == 403
+        await prompt_db.grant_capability("alice", "evaluation:view")
+        response = await client.get(url, params={"suite_id": suite.suite.suiteId, "limit": 3})
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["hasMore"] is True
+        assert (await client.get(url, params={"limit": 100})).status_code == 422

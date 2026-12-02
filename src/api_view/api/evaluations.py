@@ -24,6 +24,7 @@ from api_view.auth import require_same_origin_request, require_user
 from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, CaptureRequest, Variant, experiment_summary, TaskKeyConflict
 from agent.evaluation.online_failures import OnlineCaptureRequest, list_online_failures, capture_online_failure
 from agent.evaluation.triage import TriageUpdate,ReviewUpdate,annotation,save_annotation,reviews_for_run
+from agent.evaluation.trends import MAX_RUNS, TrendSampleLimit, read_trend
 
 
 router = APIRouter(
@@ -413,6 +414,23 @@ async def _workbench_action(awaitable):
         raise _error(409,str(exc)) from None
     except ValueError as exc:
         raise _error(422, str(exc)) from exc
+
+
+@router.get("/trends")
+async def evaluation_trends(
+    response: Response,
+    suite_id: str | None = Query(None, pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$"),
+    limit: int = Query(20, ge=1, le=MAX_RUNS),
+    actor: str = Depends(require_user),
+):
+    repository = EvaluationRepository(mysql_storage)
+    await _authorize(repository, actor=actor, maintain=False, action="TREND_READ",
+                     resource_type="EVALUATION_SUITE", resource_id=suite_id)
+    _no_store(response)
+    try:
+        return await read_trend(mysql_storage, suite_id=suite_id, limit=limit)
+    except TrendSampleLimit as exc:
+        raise _error(422, str(exc)) from None
 
 
 @router.get("/catalog")
