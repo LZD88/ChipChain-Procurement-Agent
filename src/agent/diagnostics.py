@@ -113,9 +113,10 @@ class RequestDiagnostic(BaseCallbackHandler):
             self.closed = True
             for run_id in list(self.active):
                 self._end(run_id,'incomplete')
-        route = self.route if self.route in {"direct","lightweight","sandbox","resume"} else "unclassified"
+        route = self.route if self.route in {"direct","lightweight","standard_quote","sandbox","resume"} else "unclassified"
         status = self.outcome if self.outcome in {"success","failure","interrupted","cancelled","rejected"} else "failure"
         duration = self.clock()-self.started
+        completed_at = datetime.now(timezone.utc).isoformat()
         APPLICATION_DURATION.labels(route,status).observe(duration)
         if self.first_event is not None: FIRST_EVENT.labels(route).observe(self.first_event)
         if self.first_answer is not None: ANSWER_DURATION.labels(route).observe(self.first_answer)
@@ -134,7 +135,7 @@ class RequestDiagnostic(BaseCallbackHandler):
             "route":route,"outcome":status,"durationSeconds":duration,
             "firstEventSeconds":self.first_event,"firstAnswerSeconds":self.first_answer,
             "stages":list(self.intervals),"overlappingStages":True,"links":dict(self.links),"usage":usage,
-            "timingVersion":"application-v2","toolErrors":self.tool_errors}
+            "timingVersion":"application-v2","toolErrors":self.tool_errors,"completedAt":completed_at}
 
 
 class DiagnosticStore:
@@ -162,8 +163,11 @@ class DiagnosticStore:
             await cur.execute("SELECT id FROM agent_diagnostic_maintenance WHERE id=1 FOR UPDATE")
             await cur.fetchone()
             if summary:
-                await cur.execute("INSERT IGNORE INTO agent_request_diagnostics(request_id,owner_user_id,thread_id,route,outcome,duration_seconds,summary_json) VALUES(%s,%s,%s,%s,%s,%s,%s)",
-                    (summary["requestId"],summary["owner"],summary.get("threadId"),summary["route"],summary["outcome"],summary["durationSeconds"],json.dumps(summary,ensure_ascii=False)))
+                completed_at = summary.get("completedAt")
+                completed_at = (datetime.fromisoformat(completed_at).astimezone(timezone.utc).replace(tzinfo=None)
+                                if completed_at else None)
+                await cur.execute("INSERT IGNORE INTO agent_request_diagnostics(request_id,owner_user_id,thread_id,route,outcome,duration_seconds,summary_json,created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,COALESCE(%s,UTC_TIMESTAMP(6)))",
+                    (summary["requestId"],summary["owner"],summary.get("threadId"),summary["route"],summary["outcome"],summary["durationSeconds"],json.dumps(summary,ensure_ascii=False),completed_at))
             while True:
                 await cur.execute("DELETE FROM agent_request_diagnostics WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL %s DAY LIMIT 1000", (self.retention_days,))
                 DIAGNOSTIC_WRITES.labels("expired").inc(cur.rowcount)

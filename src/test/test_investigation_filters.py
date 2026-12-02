@@ -1,4 +1,5 @@
 import httpx,pytest
+from datetime import datetime, timedelta, timezone
 from fastapi import FastAPI
 from api_view.auth import require_user
 from agent.diagnostics import RequestDiagnostic,DiagnosticStore
@@ -24,3 +25,43 @@ async def test_filters_preserve_owner_scope_and_legacy(prompt_db,monkeypatch):
   assert (await client.get('/api/diagnostics/requests?size=101')).status_code==422
   detail=(await client.get('/api/diagnostics/requests/'+ids[0])).json();assert detail['toolErrors']==1 and detail['stages'][0]['name']=='inventory_query'
   assert 'private-input' not in str(detail) and 'private-error' not in str(detail)
+
+
+@pytest.mark.asyncio
+async def test_alert_window_and_first_answer_sort_preserve_population(prompt_db, monkeypatch):
+    from api_view.api import diagnostics
+    monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
+    app = FastAPI()
+    app.include_router(diagnostics.router, prefix="/api")
+    app.dependency_overrides[require_user] = lambda: "alice"
+    store = DiagnosticStore(prompt_db)
+    start = datetime.now(timezone.utc) - timedelta(minutes=10)
+    end = start + timedelta(minutes=5)
+    ids = []
+    for owner, outcome, elapsed, first, stamp in [
+        ("alice", "failure", 30, 2, start),
+        ("alice", "success", 30, 2, start + timedelta(seconds=30)),
+        ("alice", "failure", 20, 4, end),
+        ("alice", "success", 10, None, end),
+        ("alice", "interrupted", 90, 10, end),
+        ("bob", "failure", 60, 15, end),
+        ("alice", "failure", 60, 12, end + timedelta(microseconds=1)),
+    ]:
+        diagnostic = RequestDiagnostic()
+        diagnostic.owner, diagnostic.outcome, diagnostic.route = owner, outcome, "standard_quote"
+        summary = diagnostic.finish()
+        summary.update(durationSeconds=elapsed, firstAnswerSeconds=first, completedAt=stamp.isoformat())
+        await store.persist(summary)
+        ids.append(diagnostic.request_id)
+    query = dict(start=start.isoformat(), end=end.isoformat(), completion_window="true",
+                 completed_only="true", route="standard_quote")
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        url = "/api/diagnostics/requests"
+        slow = await client.get(url, params={**query, "min_duration": 10, "min_duration_exclusive": "true", "sort": "slowest"})
+        assert slow.status_code == 200, slow.text
+        assert slow.json()["completionWindow"] is True
+        assert [item["requestId"] for item in slow.json()["items"]] == [ids[1], ids[2]]
+        first = await client.get(url, params={**query, "sort": "first_answer"})
+        assert [item["requestId"] for item in first.json()["items"]] == [ids[2], ids[1]]
+        assert first.json()["items"][0]["firstAnswerSeconds"] == 4
+        assert (await client.get(url, params={**query, "all_users": "true"})).status_code == 403
