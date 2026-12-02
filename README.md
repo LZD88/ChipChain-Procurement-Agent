@@ -8,6 +8,22 @@
 ![MySQL](https://img.shields.io/badge/MySQL-8.0-4479A1?logo=mysql&logoColor=white)
 ![OpenSandbox](https://img.shields.io/badge/Sandbox-OpenSandbox-7C3AED)
 
+## 使用手册
+
+登录采购助手后，新建会话并点击 **标准供应商比价**，也可以复制下面的示例并替换采购条件。
+
+```text
+标准比价：500片六轴惯性传感器，预算9000元，14天内交付
+```
+
+1. **核对比价结果**。先看候选供应商是否满足预算、交期和起订量，再复制回答中的决策编号。
+2. **查看决策证据**。在工作台顶部点击 **决策证据**，按编号查询候选明细、评分和淘汰原因。
+3. **查看处理过程**。点击 **本次处理详情 ↗**，在 Agent 观测中心查看模型和工具各花了多久。
+
+![标准比价操作示意。① 点击预设案例。② 在输入框修改采购条件。](docs/user-guide/images/assistant-workspace.png)
+
+[完整操作手册](docs/user-guide/README.md) · [采购助手](docs/user-guide/README.md#采购助手) · [ERP 采购协同平台](docs/user-guide/README.md#erp-采购协同平台) · [Agent 观测中心](docs/user-guide/README.md#agent-观测中心) · [评测中心](docs/user-guide/README.md#评测中心) · [后端实验项目](docs/user-guide/README.md#后端实验项目)
+
 ## 项目亮点
 
 - **端到端采购闭环**：将自然语言需求一次编排为物料匹配、库存核验、供应商准入、预算/交期/MOQ 校验、可解释推荐和采购单创建。
