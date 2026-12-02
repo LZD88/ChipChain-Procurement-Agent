@@ -144,8 +144,8 @@ class PromptRepository:
             version = row["version"] if row else None
             if binding and binding.get("pending") and not resume:
                 raise ReleaseConflict("当前会话有待处理的确认事项，请先完成审批或补充信息")
-            if route == "direct":
-                snapshot, cohort = None, "direct"
+            if route in {"direct", "standard_quote"}:
+                snapshot, cohort = None, route
             else:
                 if resume and not row:
                     # Only approvals originating before activation can legitimately lack a binding.
@@ -179,7 +179,7 @@ class PromptRepository:
                 return
             await cur.execute("UPDATE prompt_request_samples SET status=%s,route=%s,sample_json=%s,finished_at=UTC_TIMESTAMP(6) WHERE request_id=%s",
                               (status, data.get("route", row["route"]), canonical({**decode(row["sample_json"]), **data}), admission["requestId"]))
-            if row["route"] != "direct":
+            if row["route"] not in {"direct", "standard_quote"}:
                 await cur.execute("UPDATE thread_prompt_bindings SET binding_json=JSON_SET(binding_json,'$.pending',CAST(%s AS JSON)) WHERE thread_id=%s",
                                   ("true" if status == "interrupted" else "false", row["thread_id"]))
 
@@ -204,7 +204,7 @@ class PromptRepository:
             await cur.execute("SELECT version,COUNT(*) AS count FROM thread_prompt_bindings WHERE JSON_EXTRACT(binding_json,'$.pending')=true GROUP BY version")
             pending = list(await cur.fetchall())
         return {"releaseId": release_id, "hours": hours, "since": since, "until": now(),
-                "cohorts": {arm: summarize([r for r in rows if r["cohort"] == arm]) for arm in ("stable", "canary", "historical", "direct", "legacy")},
+                "cohorts": {arm: summarize([r for r in rows if r["cohort"] == arm]) for arm in ("stable", "canary", "historical", "direct", "legacy", "standard_quote")},
                 "versions": {version: summarize([r for r in rows if r["version"] == version]) for version in sorted({r["version"] for r in rows if r["version"]})},
                 "pendingApprovals": pending, "retentionDays": 30, "timingScope": "stream_excluding_input_guard"}
 

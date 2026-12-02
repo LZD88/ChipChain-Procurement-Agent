@@ -544,6 +544,8 @@ async def stream_chat_response(
 
         if direct_response is not None and resume_data is None:
             agent_graph = agent_loader.get_direct_response_agent(direct_response)
+        elif route.mode == "standard_quote":
+            agent_graph = agent_loader.get_standard_quote_agent(route.quote)
         elif route.mode == "lightweight":
             agent_graph = (agent_loader.get_lightweight_agent(prompt_snapshot=prompt_snapshot)
                            if prompt_snapshot else agent_loader.get_lightweight_agent())
@@ -562,8 +564,10 @@ async def stream_chat_response(
             yield create_sse_message({
                 "type": "progress",
                 "stage": "reasoning",
-                "message": ("正在处理您的问题…" if route.mode == "lightweight"
-                            else "正在拆解需求，核验库存、预算、交期与供应商…"),
+                "message": {
+                    "lightweight": "正在处理您的问题…",
+                    "standard_quote": "正在用采购规则核验报价与交期…",
+                }.get(route.mode, "正在拆解需求，核验库存、预算、交期与供应商…"),
                 "thread_id": thread_id,
             })
 
@@ -942,11 +946,11 @@ async def stream_chat_response(
             # 普通请求和审批恢复都保存已取得的消息，避免成功工具结果在异常后丢失。
             await agent_loader.save_display_messages(thread_id, display_messages)
         write_debug_log(debug_log, "STREAM_ERROR", {"error": str(e)})
+        observation.finish("failure")
         yield create_sse_message({
             "type": "error",
             "message": str(e) or "请求处理失败，请稍后重试。"
         })
-        observation.finish("failure")
     finally:
         import anyio
         observation.finish("cancelled")

@@ -65,3 +65,22 @@ def register_inventory_tools(mcp: FastMCP):
             return result.get("data", [])
         except Exception as e:
             return [f'没有查询到任何信息，而且报错: {e}']
+
+    @mcp.tool(name="inventory_replenishment")
+    async def net_replenishment(part_id: int, ctx: Context) -> dict:
+        """按 ERP 物料编号查询净补货建议。仅查询，解释 ERP 返回的预测日期、
+        预计库存、在途到货、耗用来源和建议数量，不自行估算或创建采购申请。"""
+        if not 1 <= part_id <= 9223372036854775807:
+            return {"error": "需要有效的 ERP 物料编号"}
+        client = ctx.request_context.lifespan_context["http_client"]
+        try:
+            response = await client.get(f"/v2/intelligence/replenishment/{part_id}")
+            if response.status_code == 404:
+                return {"error": "该物料暂无 ERP 补货预测"}
+            response.raise_for_status()
+            payload = response.json()
+            if payload.get("code") == 200 and isinstance(payload.get("data"), dict):
+                return payload["data"]
+        except Exception:
+            pass
+        return {"error": "ERP 补货预测暂不可用，请稍后重试"}

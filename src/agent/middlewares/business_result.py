@@ -7,7 +7,9 @@ from langchain_core.messages import AIMessage, ToolMessage
 from agent.middlewares.business_tool_selection import ordinary_procurement
 
 
-def _data(content):
+def parse_business_result(content):
+    if isinstance(content, dict):
+        return content
     if isinstance(content, list):
         content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict))
     try:
@@ -59,7 +61,7 @@ class BusinessResultMiddleware(AgentMiddleware):
         call = previous.tool_calls[0]
         name, answer = call["name"], None
         if self.role == "procurement-analyst" and name == "procurement_compare":
-            data = _data(last.content)
+            data = parse_business_result(last.content)
             if last.status == "error" or (data and data.get("error")):
                 answer = "规则引擎比价失败，工具返回异常，无法生成可靠推荐。请检查条件或稍后重试；本次未创建订单。"
             elif data:
@@ -68,7 +70,7 @@ class BusinessResultMiddleware(AgentMiddleware):
             if last.status != "error" and isinstance(last.content, str) and last.content.startswith("规则引擎比价"):
                 answer = last.content
         elif self.role in {"procurement-order", "procurement-orchestrator"} and name in {"order_create", "order_update"}:
-            data = _data(last.content)
+            data = parse_business_result(last.content)
             if last.status == "error" and isinstance(last.content, str) and last.content.startswith(f"User rejected the tool call for `{name}`"):
                 answer = "人工审批已拒绝，本次订单操作未执行。"
             elif last.status != "error" and data and not data.get("error") and (data.get("orderNumber") or data.get("orderId")):

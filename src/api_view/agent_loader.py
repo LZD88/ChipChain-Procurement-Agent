@@ -22,6 +22,7 @@ from agent.backends import sandbox_manager
 from agent.mysql_storage import mysql_storage
 from api_view.runtime_preparation import RuntimePreparation
 from agent.lightweight_agent import create_lightweight_agent
+from agent.standard_quote import build_standard_quote_graph
 from agent.runtime_config import RuntimeConfig
 from api_view.observability import PREPARATION_SCHEDULE
 from agent.prompt_releases.repository import enabled as prompt_releases_enabled
@@ -164,6 +165,11 @@ class AgentLoader:
                 self._precomputed, checkpointer=mysql_storage.checkpointer,
             )
         return self._lightweight_graph
+
+    def get_standard_quote_agent(self, quote):
+        tools = self._precomputed.analyst_mcp_tools if self._precomputed else ()
+        tool = next((candidate for candidate in tools if candidate.name == "procurement_compare"), None)
+        return build_standard_quote_graph(tool, quote, checkpointer=mysql_storage.checkpointer)
 
     async def has_pending_interrupt(self, thread_id):
         """Do not replace an interrupted graph with a different request path."""

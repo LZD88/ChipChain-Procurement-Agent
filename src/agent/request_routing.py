@@ -7,21 +7,31 @@ cannot grant the restricted agent filesystem, execution or write tools.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from decimal import Decimal
 import re
 import unicodedata
 from typing import Literal
 
 
 @dataclass(frozen=True)
+class StandardQuote:
+    part_name: str
+    quantity: int
+    budget: Decimal
+    max_lead_time_days: int
+
+
+@dataclass(frozen=True)
 class RequestRoute:
-    mode: Literal["lightweight", "sandbox"]
+    mode: Literal["lightweight", "sandbox", "standard_quote"]
     reason: str
+    quote: StandardQuote | None = None
 
 
 # Exact names, not prefixes: newly registered tools must be reviewed explicitly.
 READ_ONLY_TOOLS = frozenset({
     "supplier_get", "supplier_query", "part_query", "part_search",
-    "part_by_supplier", "inventory_query", "inventory_warning", "order_search_details",
+    "part_by_supplier", "inventory_query", "inventory_warning", "inventory_replenishment", "order_search_details",
 })
 
 _WORKSPACE = re.compile(
@@ -54,6 +64,18 @@ _KNOWLEDGE = re.compile(
 _READ_INTENT = re.compile(r"查询|查看|查一下|查下|查查|看一下|检查|列出|搜索|检索|有哪些|有多少|多少钱|多少|预警")
 _DOMAIN = re.compile(r"库存|供应商|物料|零部件|订单|交期|单价|价格|合作状态")
 _FOLLOWUP = re.compile(r"(?:请)?(?:继续|接着做|接着来|照上面做|按上面做|就这么办|按你说的做)[吧啊呀]?[!！?？。.\s]*")
+_STANDARD_QUOTE = re.compile(
+    r"(?:请|帮我)?\s*(?:标准比价|比价)\s*:?\s*"
+    r"(?P<quantity>[1-9][0-9]{0,7})\s*(?:片|个|件|颗)\s*"
+    r"(?P<part>[\w .()+-]{1,64}?)\s*[,;]\s*"
+    r"预算\s*:?\s*(?P<budget>[0-9]{1,10}(?:\.[0-9]{1,2})?)\s*元\s*[,;]\s*"
+    r"(?:要求\s*)?(?:交期\s*:?\s*)?(?P<days>[1-9][0-9]{0,2})\s*天"
+    r"(?:\s*内(?:交付|到货)?)?[。.!！]?"
+)
+_NET_REPLENISHMENT = re.compile(
+    r"(?:请\s*)?(?:查询|查看|查一下)\s*物料\s*(?:编号\s*)?[1-9][0-9]{0,18}"
+    r"\s*的\s*(?:按日|净)补货(?:建议|预测)[。.!！?？]?"
+)
 
 
 def route_request(message: str, *, enabled: bool = True, resume: bool = False) -> RequestRoute:
@@ -72,8 +94,17 @@ def route_request(message: str, *, enabled: bool = True, resume: bool = False) -
     # truncate a suffix which may contain a write or execution instruction.
     if _WORKSPACE.search(text):
         return RequestRoute("sandbox", "workspace")
+    if _NET_REPLENISHMENT.fullmatch(text):
+        return RequestRoute("lightweight", "readonly")
     if _WRITE.search(text.replace("采购订单", "订单")):
         return RequestRoute("sandbox", "business_write")
+    quote = _STANDARD_QUOTE.fullmatch(text)
+    if quote:
+        part = quote["part"].strip()
+        budget = Decimal(quote["budget"])
+        if part and any(char.isalnum() for char in part) and not _COMPLEX.search(part) and budget > 0:
+            fields = StandardQuote(part, int(quote["quantity"]), budget, int(quote["days"]))
+            return RequestRoute("standard_quote", "standard_quote", fields)
     if _COMPLEX.search(text):
         return RequestRoute("sandbox", "complex")
     if len(text) > 300:

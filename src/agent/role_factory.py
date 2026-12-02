@@ -9,7 +9,7 @@ def build_role_definitions(precomputed, mcp_tools, backend, summary_model, web_s
         "name": "procurement-analyst",
         "description": (
             "采购分析专家。负责基于确定性规则的供应商比价、物料行情分析、采购策略建议、 "
-            "市场调研、成本评估等需要多步数据收集和深度分析的任务。 "
+            "市场调研、成本评估、ERP 净补货查询等任务。 "
             '当用户需求涉及"分析"、"对比"、"报告"、"建议"、"评估"、 '
             '"行情"、"比价"、"筛选"等关键词时，应委派给此子 Agent。'
         ),
@@ -22,6 +22,7 @@ def build_role_definitions(precomputed, mcp_tools, backend, summary_model, web_s
             mcp_tools["order_search_details"],
             mcp_tools["inventory_warning"],
             mcp_tools["procurement_compare"],
+            *([mcp_tools["inventory_replenishment"]] if "inventory_replenishment" in mcp_tools else []),
             precomputed.chart_tool,
             web_search,
         ],

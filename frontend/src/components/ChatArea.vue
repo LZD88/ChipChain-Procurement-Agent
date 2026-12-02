@@ -14,9 +14,9 @@
             <span class="feature-icon">01</span>
             <span>多 Agent 采购闭环</span>
           </button>
-          <button type="button" class="feature-item" @click="emit('suggest', '对比六轴惯性传感器的供应商、采购价、交期和信用评级，给出推荐方案。')">
+          <button type="button" class="feature-item" @click="emit('suggest', '标准比价：500片六轴惯性传感器，预算9000元，14天内交付')">
             <span class="feature-icon">02</span>
-            <span>供应商比价与风险核验</span>
+            <span>标准供应商比价</span>
           </button>
           <button type="button" class="feature-item" @click="emit('suggest', '检查当前库存预警，并说明哪些物料需要优先补货。')">
             <span class="feature-icon">03</span>
