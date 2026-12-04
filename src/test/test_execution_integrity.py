@@ -1,13 +1,13 @@
 """All synthetic evidence lives in prompt_test_* databases, never business data."""
 import asyncio
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
 
 from test_prompt_repository_mysql import prompt_db
 from test_evaluation_manifest import manifest
-from agent.evaluation.execution_schema import ensure_execution_generations
+from agent.evaluation.execution_schema import ensure_execution_generations, require_execution_schema
 from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.evaluation.execution_control import controlled_execution
@@ -49,8 +49,9 @@ async def test_every_mode_rejects_expired_replaced_and_terminal_writers(prompt_d
         await cur.execute("UPDATE evaluation_runs SET lease_expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE run_id=%s",(run,))
     with pytest.raises(EvaluationConflictError):
         await repo.persist_execution(run,'old',case=case(result={'value':'expired'}))
-    assert await repo.recover_expired_leases() == [run]
-    assert await repo.claim_next_run(worker_id='new') == run
+    recovered_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert await repo.recover_expired_leases(now=recovered_at) == [run]
+    assert await repo.claim_next_run(worker_id='new', now=recovered_at + timedelta(seconds=30)) == run
     from agent.evaluation.worker import execute_run
     assert not await execute_run(repo,run,claim_token='old',environment={})
     assert not await execute_run(repo,run,environment={})
@@ -98,8 +99,9 @@ async def test_one_generation_requires_cases_and_all_original_assertions(prompt_
     await repo.persist_execution(run,'first',case=case(0))
     async with prompt_db.cursor() as cur:
         await cur.execute("UPDATE evaluation_runs SET lease_expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND WHERE run_id=%s",(run,))
-    await repo.recover_expired_leases()
-    await repo.claim_next_run(worker_id='second')
+    recovered_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    assert await repo.recover_expired_leases(now=recovered_at) == [run]
+    assert await repo.claim_next_run(worker_id='second', now=recovered_at + timedelta(seconds=30)) == run
     await repo.persist_execution(run,'second',case=case(1))
     with pytest.raises(EvaluationConflictError,match='incomplete cases'):
         await repo.persist_execution(run,'second',status='COMPLETED')
@@ -125,11 +127,16 @@ async def test_additive_migration_is_repeatable_and_preserves_generation_zero(pr
     assert 'executionGeneration' not in before
     async with prompt_db.cursor() as cur:
         # Simulate the previous schema in this disposable database only.
+        await cur.execute('ALTER TABLE evaluation_runs DROP COLUMN retry_not_before')
+        with pytest.raises(RuntimeError, match='schema upgrade required'):
+            await require_execution_schema(cur)
         for table in ('evaluation_assertion_results','evaluation_cases','evaluation_runs'):
             await cur.execute(f'ALTER TABLE {table} DROP COLUMN execution_generation')
         await ensure_execution_generations(cur)
         await ensure_execution_generations(cur)
+        await require_execution_schema(cur)
     assert await repo.get_report(run)==before
+    assert await repo.claim_next_run(worker_id='after-migration') is None
 
 
 @pytest.mark.asyncio

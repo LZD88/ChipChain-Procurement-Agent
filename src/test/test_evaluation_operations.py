@@ -1,5 +1,6 @@
 import asyncio
 import json
+from datetime import datetime, timedelta, timezone
 import pytest
 from test_prompt_repository_mysql import prompt_db
 from agent.evaluation.operations import WorkerHeartbeat, queue_status
@@ -101,10 +102,15 @@ asyncio.run(run())'''
         await cur.execute('UPDATE evaluation_workers SET heartbeat_at=UTC_TIMESTAMP()-INTERVAL 46 SECOND')
         await cur.execute("UPDATE evaluation_runs SET lease_expires_at=UTC_TIMESTAMP()-INTERVAL 1 SECOND WHERE lease_owner='dead-process-claim'")
     assert not (await queue_status(prompt_db))['workers'][0]['online']
-    recovered=await wb.repository.recover_expired_leases();assert len(recovered)==1
+    recovered_at = datetime.now(timezone.utc).replace(tzinfo=None)
+    recovered = await wb.repository.recover_expired_leases(now=recovered_at)
+    assert len(recovered) == 1
     restarted=WorkerHeartbeat(prompt_db);await restarted.start()
     try:
-        claim=await wb.repository.claim_next_run(worker_id='new-process-claim');assert claim==recovered[0]
+        claim = await wb.repository.claim_next_run(
+            worker_id='new-process-claim', now=recovered_at + timedelta(seconds=30),
+        )
+        assert claim == recovered[0]
         with pytest.raises(EvaluationConflictError):await wb.repository.persist_candidate(claim,'dead-process-claim',status='COMPLETED')
         # A live heartbeat does not make a research run eligible for release.
         run=await wb.repository.get_report(claim)

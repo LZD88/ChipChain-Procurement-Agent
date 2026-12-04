@@ -21,6 +21,9 @@ def _decode(value):
     return value if value is None or isinstance(value, (dict, list)) else json.loads(value)
 
 
+LEASE_RECOVERY_DELAYS_SECONDS = (30, 60)
+
+
 class EvaluationConflictError(RuntimeError):
     pass
 
@@ -272,16 +275,19 @@ class EvaluationRepository:
             lease_expires = now + timedelta(seconds=lease_seconds)
             await cur.execute(
                 "SELECT run_id FROM evaluation_runs WHERE status='QUEUED' "
-                "AND cancel_requested_at IS NULL AND (execution_mode NOT IN ('prompt-candidate','experiment') OR NOT EXISTS "
-                "(SELECT 1 FROM evaluation_runs active WHERE active.execution_mode IN ('prompt-candidate','experiment') AND active.status='RUNNING')) ORDER BY created_at,run_id "
-                "LIMIT 1 FOR UPDATE SKIP LOCKED"
+                "AND cancel_requested_at IS NULL AND (retry_not_before IS NULL OR retry_not_before<=%s) "
+                "AND (execution_mode NOT IN ('prompt-candidate','experiment') OR NOT EXISTS "
+                "(SELECT 1 FROM evaluation_runs active WHERE active.execution_mode IN ('prompt-candidate','experiment') AND active.status='RUNNING')) "
+                "ORDER BY created_at,run_id LIMIT 1 FOR UPDATE SKIP LOCKED",
+                (now,),
             )
             row = await cur.fetchone()
             if not row:
                 return None
             await cur.execute(
                 "UPDATE evaluation_runs SET status='RUNNING',lease_owner=%s,lease_expires_at=%s,"
-                "started_at=%s,execution_generation=execution_generation+1,finished_at=NULL WHERE run_id=%s AND status='QUEUED'",
+                "started_at=%s,execution_generation=execution_generation+1,finished_at=NULL,retry_not_before=NULL "
+                "WHERE run_id=%s AND status='QUEUED'",
                 (worker_id, lease_expires, now, row["run_id"]),
             )
             if cur.rowcount != 1:
@@ -358,27 +364,45 @@ class EvaluationRepository:
             except (KeyError,TypeError,ValueError): pass
         return status!='CANCELLED'
 
-    async def recover_expired_leases(self, *, now=None, limit: int = 100):
-        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
-        if limit < 1 or limit > 1000:
+    async def recover_expired_leases(self, *, now: datetime | None = None, limit: int = 100) -> list[str]:
+        if not 1 <= limit <= 1000:
             raise ValueError("invalid lease recovery limit")
         async with self.storage.cursor(transaction=True) as cur:
+            if now is None:
+                await cur.execute("SELECT UTC_TIMESTAMP(6) AS stamp")
+                now = (await cur.fetchone())["stamp"]
             await cur.execute(
-                "SELECT run_id FROM evaluation_runs WHERE status='RUNNING' "
-                "AND lease_expires_at<%s ORDER BY lease_expires_at LIMIT %s FOR UPDATE SKIP LOCKED",
+                "SELECT run_id, execution_generation, cancel_requested_at FROM evaluation_runs "
+                "WHERE status='RUNNING' AND lease_expires_at<=%s "
+                "ORDER BY lease_expires_at,run_id LIMIT %s FOR UPDATE SKIP LOCKED",
                 (now, limit),
             )
             rows = await cur.fetchall()
-            ids = [row["run_id"] for row in rows]
-            for run_id in ids:
+            for row in rows:
+                # Every new claim increments the generation. A run only requeues after a lease loss.
+                expirations = max(1, row["execution_generation"])
+                retry_at = None
+                if row["cancel_requested_at"] is not None:
+                    status, reason = "CANCELLED", "cancelled"
+                elif expirations > len(LEASE_RECOVERY_DELAYS_SECONDS):
+                    status, reason = "FAILED", "worker_lease_retry_exhausted"
+                else:
+                    status, reason = "QUEUED", "worker_lease_expired"
+                    retry_at = now + timedelta(seconds=LEASE_RECOVERY_DELAYS_SECONDS[expirations - 1])
+
+                result = {"incomplete": True, "reason": reason, "leaseExpirations": expirations}
                 await cur.execute(
-                    "UPDATE evaluation_runs SET status=IF(cancel_requested_at IS NULL,'QUEUED','CANCELLED'),finished_at=IF(cancel_requested_at IS NULL,NULL,%s),lease_owner=NULL,lease_expires_at=NULL,"
-                    "result_json=JSON_OBJECT('incomplete',TRUE,'reason','worker_lease_expired') "
-                    "WHERE run_id=%s AND status='RUNNING' AND lease_expires_at<%s",
-                    (now, run_id, now),
+                    "UPDATE evaluation_runs SET status=%s,finished_at=%s,retry_not_before=%s,"
+                    "lease_owner=NULL,lease_expires_at=NULL,result_json=%s WHERE run_id=%s",
+                    (status, None if retry_at is not None else now, retry_at, _json(result), row["run_id"]),
                 )
-                await cur.execute("INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) SELECT requested_by,'EXECUTION_RECOVER','EVALUATION_RUN',run_id,'INCOMPLETE',JSON_OBJECT('generation',execution_generation,'reason','worker_lease_expired'),UTC_TIMESTAMP(6) FROM evaluation_runs WHERE run_id=%s", (run_id,))
-            return ids
+                await cur.execute(
+                    "INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) "
+                    "SELECT requested_by,'EXECUTION_RECOVER','EVALUATION_RUN',run_id,%s,%s,%s "
+                    "FROM evaluation_runs WHERE run_id=%s",
+                    ("INCOMPLETE" if retry_at is not None else status, _json(result), now, row["run_id"]),
+                )
+            return [row["run_id"] for row in rows]
 
     async def cancellation_requested(self, run_id: str, *, worker_id: str | None = None) -> bool:
         async with self.storage.cursor() as cur:

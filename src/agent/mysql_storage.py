@@ -308,6 +308,7 @@ APPLICATION_DDL = {
         lease_owner VARCHAR(128) NULL,
         lease_expires_at DATETIME(6) NULL,
         execution_generation BIGINT UNSIGNED NOT NULL DEFAULT 0,
+        retry_not_before DATETIME(6) NULL,
         created_at DATETIME(6) NOT NULL,
         started_at DATETIME(6) NULL,
         finished_at DATETIME(6) NULL,

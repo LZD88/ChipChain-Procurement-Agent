@@ -113,8 +113,11 @@ async def test_expired_claim_cannot_write_or_renew(prompt_db):
     assert not await repo.renew_lease(run, worker_id="old-claim")
     with pytest.raises(EvaluationConflictError):
         await repo.persist_candidate(run, "old-claim", case=synthetic_case(candidate_suite("alice").scenarios[0], 1))
-    assert run in await repo.recover_expired_leases()
-    await repo.claim_next_run(worker_id="new-claim", lease_seconds=120)
+    recovered_at = now()
+    assert run in await repo.recover_expired_leases(now=recovered_at)
+    assert await repo.claim_next_run(
+        worker_id="new-claim", lease_seconds=120, now=recovered_at + timedelta(seconds=30),
+    ) == run
     with pytest.raises(EvaluationConflictError):
         await repo.persist_candidate(run, "old-claim", status="COMPLETED", report={"passed": True})
 
