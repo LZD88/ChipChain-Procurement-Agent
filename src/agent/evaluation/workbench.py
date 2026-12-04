@@ -236,7 +236,8 @@ class Workbench:
         if row["body_hash"] != digest(body): raise TaskKeyConflict("同一重试标识不能用于不同评测内容")
         return json.loads(row["result_json"]) if isinstance(row["result_json"],str) else row["result_json"]
 
-    async def enqueue(self, manifests, actor, *, failure_id=None, key=None, operation="task", body=None):
+    async def enqueue(self, manifests, actor, *, failure_id=None, key=None, operation="task", body=None,
+                      rerun_sources: list[dict] | None = None):
         ids = []
         async with self.storage.cursor(transaction=True) as cur:
             if key:
@@ -256,7 +257,7 @@ class Workbench:
                 if await cur.fetchone():
                     raise EvaluationConflictError("该案例已有重跑任务，请等待完成或取消后再试")
             # Pair admission and failure-to-replay links commit with queued runs.
-            for manifest in manifests:
+            for index, manifest in enumerate(manifests):
                 run_id = str(uuid4())
                 await cur.execute("INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,manifest_json,created_at) VALUES(%s,%s,%s,%s,%s,'QUEUED',%s,UTC_TIMESTAMP(6))",
                     (run_id, manifest.suiteId, manifest.suiteVersion, actor, manifest.executionMode,
@@ -265,9 +266,11 @@ class Workbench:
                     await cur.execute("INSERT INTO evaluation_failure_replays(failure_id,run_id,created_at) VALUES(%s,%s,UTC_TIMESTAMP(6))", (failure_id, run_id))
                 metadata = {"experimentId": manifest.experimentId, "failureCaseId": failure_id}
                 action = "TASK_CREATE"
-                if operation == "rerun":
+                if rerun_sources is not None:
+                    source = rerun_sources[index]
                     action = "RUN_RERUN"
-                    metadata["sourceRunId"] = body["runId"]
+                    metadata["sourceRunId"] = source["run_id"]
+                    metadata["sourceExperimentId"] = source["manifest"].get("experimentId")
                 await cur.execute(
                     "INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) "
                     "VALUES(%s,%s,'EVALUATION_RUN',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))",
@@ -344,6 +347,7 @@ class Workbench:
         ]
         ids = await self.enqueue(
             manifests, actor, failure_id=failure_id, key=idempotency_key, operation="rerun", body=body,
+            rerun_sources=sources,
         )
         return {"runId": ids[selected], "status": "QUEUED", "experimentId": ids.experiment_id}
 

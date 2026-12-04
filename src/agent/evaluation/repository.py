@@ -400,7 +400,8 @@ class EvaluationRepository:
                     "INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) "
                     "SELECT requested_by,'EXECUTION_RECOVER','EVALUATION_RUN',run_id,%s,%s,%s "
                     "FROM evaluation_runs WHERE run_id=%s",
-                    ("INCOMPLETE" if retry_at is not None else status, _json(result), now, row["run_id"]),
+                    ("INCOMPLETE" if retry_at is not None else status,
+                     _json({**result, "generation": row["execution_generation"]}), now, row["run_id"]),
                 )
             return [row["run_id"] for row in rows]
 

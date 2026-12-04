@@ -1,5 +1,6 @@
 """Lease-exhausted tasks restart with new identities in disposable MySQL."""
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -100,6 +101,17 @@ async def test_exhausted_arm_restarts_a_new_complete_pair(prompt_db):
             )
             statuses = sorted(row["status"] for row in await cur.fetchall())
         assert statuses == (["CANCELLED", "FAILED"] if experiment_id == pair["experimentId"] else ["QUEUED", "QUEUED"])
+    async with prompt_db.cursor() as cur:
+        await cur.execute(
+            "SELECT r.manifest_json, e.metadata_json FROM evaluation_audit_events e "
+            "JOIN evaluation_runs r ON r.run_id=e.resource_id WHERE e.action='RUN_RERUN'",
+        )
+        by_arm = {}
+        for row in await cur.fetchall():
+            event = json.loads(row["metadata_json"])
+            assert event["sourceExperimentId"] == pair["experimentId"]
+            by_arm[json.loads(row["manifest_json"])["experimentArm"]] = event["sourceRunId"]
+    assert by_arm == {"baseline": baseline, "candidate": candidate}
 
 
 @pytest.mark.asyncio
