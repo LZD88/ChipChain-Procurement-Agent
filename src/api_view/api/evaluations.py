@@ -21,7 +21,16 @@ from agent.evaluation.repository import EvaluationConflictError, EvaluationRepos
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.mysql_storage import mysql_storage
 from api_view.auth import require_same_origin_request, require_user
-from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, CaptureRequest, Variant, experiment_summary, TaskKeyConflict
+from agent.evaluation.workbench import (
+    CaptureRequest,
+    ExperimentRequest,
+    RerunSourceNotFound,
+    TaskKeyConflict,
+    TaskRequest,
+    Variant,
+    Workbench,
+    experiment_summary,
+)
 from agent.evaluation.online_failures import OnlineCaptureRequest, list_online_failures, capture_online_failure
 from agent.evaluation.triage import TriageUpdate,ReviewUpdate,annotation,save_annotation,reviews_for_run
 from agent.evaluation.trends import MAX_RUNS, TrendSampleLimit, read_trend
@@ -450,6 +459,20 @@ async def evaluation_queue(response: Response, actor: str = Depends(require_user
 async def create_task(body: TaskRequest, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
     workbench = await _workbench_access(actor, response, maintain=True, action="TASK_CREATE")
     return await _workbench_action(workbench.create_task(body, actor,idempotency_key=idempotency_key))
+
+
+@router.post("/runs/{run_id}/rerun", status_code=202)
+async def rerun_evaluation(
+    run_id: str,
+    response: Response,
+    actor: str = Depends(require_user),
+    idempotency_key: str = Header(min_length=8, max_length=128),
+):
+    workbench = await _workbench_access(actor, response, maintain=True, action="RUN_RERUN")
+    try:
+        return await _workbench_action(workbench.rerun(run_id, actor, idempotency_key=idempotency_key))
+    except RerunSourceNotFound as exc:
+        raise _error(404, str(exc)) from None
 
 
 @router.get("/online-failures")

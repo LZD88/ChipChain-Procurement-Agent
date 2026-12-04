@@ -70,7 +70,7 @@ jobs:
           src/test/test_investigation_filters.py src/test/test_request_diagnostics.py
           src/test/test_usage_accounting.py src/test/test_evaluation_api_cli.py
           src/test/test_evaluation_workbench.py src/test/test_evaluation_operations.py
-          src/test/test_evaluation_queue_mysql.py src/test/test_evaluation_metrics.py
+          src/test/test_evaluation_queue_mysql.py src/test/test_evaluation_lease_rerun.py src/test/test_evaluation_metrics.py
           src/test/test_evaluation_comparison.py src/test/test_prompt_execution.py
           src/test/test_prompt_lifecycle.py src/test/test_request_routing.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py

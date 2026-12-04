@@ -102,6 +102,10 @@ class TaskKeyConflict(EvaluationConflictError):
     pass
 
 
+class RerunSourceNotFound(LookupError):
+    pass
+
+
 class EnqueuedIds(list):
     def __init__(self, ids, experiment_id=None):
         super().__init__(ids)
@@ -259,8 +263,16 @@ class Workbench:
                      json.dumps({**manifest.model_dump(mode="json"), "manifestFingerprint": manifest.fingerprint()})))
                 if failure_id:
                     await cur.execute("INSERT INTO evaluation_failure_replays(failure_id,run_id,created_at) VALUES(%s,%s,UTC_TIMESTAMP(6))", (failure_id, run_id))
-                await cur.execute("INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) VALUES(%s,'TASK_CREATE','EVALUATION_RUN',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))",
-                    (actor, run_id, json.dumps({"experimentId": manifest.experimentId, "failureCaseId": failure_id})))
+                metadata = {"experimentId": manifest.experimentId, "failureCaseId": failure_id}
+                action = "TASK_CREATE"
+                if operation == "rerun":
+                    action = "RUN_RERUN"
+                    metadata["sourceRunId"] = body["runId"]
+                await cur.execute(
+                    "INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at) "
+                    "VALUES(%s,%s,'EVALUATION_RUN',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))",
+                    (actor, action, run_id, json.dumps(metadata)),
+                )
                 ids.append(run_id)
             if key:
                 saved={"ids":ids,"experimentId":manifests[0].experimentId}
@@ -291,6 +303,98 @@ class Workbench:
             raise ValueError("请至少改变模型、提示词或技能中的一项")
         ids = await self.enqueue(manifests, actor,key=idempotency_key,operation="experiment",body=body)
         return {"experimentId": ids.experiment_id, "baselineRunId": ids[0], "candidateRunId": ids[1], "status": "QUEUED"}
+
+    async def rerun(self, run_id: str, actor: str, *, idempotency_key: str) -> dict:
+        original = await self.repository.get_run(run_id)
+        if original is None:
+            raise RerunSourceNotFound("评测运行不存在")
+        if original["status"] != "FAILED" or (original["result"] or {}).get("reason") != "worker_lease_retry_exhausted":
+            raise EvaluationConflictError("只允许重新运行因多次失租而终止的评测")
+        mode = original["execution_mode"]
+        if mode == "prompt-candidate":
+            raise EvaluationConflictError("请前往提示词发布页，重新创建稳定版与候选版的配对评测")
+
+        body = {"runId": run_id}
+        paired = mode == "experiment" and bool(original["manifest"].get("experimentId"))
+        selected = int(paired and original["manifest"].get("experimentArm") == "candidate")
+        saved = await self.cached_task(actor, "rerun", idempotency_key, body)
+        if saved:
+            return {"runId": saved["ids"][selected], "status": "QUEUED", "experimentId": saved["experimentId"]}
+
+        sources = await self._rerun_pair(original["manifest"]["experimentId"]) if paired else [original]
+        deployment, fixtures = deployment_fingerprint(), digest(load_default_inputs()[1])
+        manifests = [await self._validated_rerun_input(source, deployment, fixtures) for source in sources]
+        failure_id = manifests[0].failureCaseId
+        if paired and any(manifest.failureCaseId for manifest in manifests):
+            raise EvaluationConflictError("配对实验的归档关联不一致，无法重新运行")
+        if failure_id:
+            async with self.storage.cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM evaluation_failure_replays WHERE run_id=%s AND failure_id=%s",
+                    (run_id, failure_id),
+                )
+                if await cur.fetchone() is None:
+                    raise EvaluationConflictError("原评测的失败案例关联不存在，无法重新运行")
+
+        experiment_id = str(uuid4()) if paired else None
+        started_at = _now()
+        manifests = [
+            manifest.model_copy(update={"startedAt": started_at, "experimentId": experiment_id})
+            for manifest in manifests
+        ]
+        ids = await self.enqueue(
+            manifests, actor, failure_id=failure_id, key=idempotency_key, operation="rerun", body=body,
+        )
+        return {"runId": ids[selected], "status": "QUEUED", "experimentId": ids.experiment_id}
+
+    async def _rerun_pair(self, experiment_id: str) -> list[dict]:
+        async with self.storage.cursor() as cur:
+            await cur.execute(
+                "SELECT run_id,suite_id,suite_version,execution_mode,status,manifest_json FROM evaluation_runs "
+                "WHERE execution_mode='experiment' AND JSON_UNQUOTE(JSON_EXTRACT(manifest_json,'$.experimentId'))=%s LIMIT 3",
+                (experiment_id,),
+            )
+            rows = await cur.fetchall()
+        arms = {}
+        for row in rows:
+            payload = row.pop("manifest_json")
+            manifest = json.loads(payload) if isinstance(payload, str) else payload
+            arms[manifest.get("experimentArm")] = {**row, "manifest": manifest}
+        if len(rows) != 2 or set(arms) != {"baseline", "candidate"}:
+            raise EvaluationConflictError("原实验的配对记录不完整，无法重新运行")
+        if len({(run["suite_id"], run["suite_version"]) for run in arms.values()}) != 1:
+            raise EvaluationConflictError("原实验两组的套件版本不一致，无法重新运行")
+        if any(run["status"] not in {"COMPLETED", "FAILED", "PARTIAL", "CANCELLED", "TIMED_OUT"} for run in arms.values()):
+            raise EvaluationConflictError("请等待两组原实验都结束后重跑")
+        return [arms["baseline"], arms["candidate"]]
+
+    async def _validated_rerun_input(self, run: dict, deployment: str, fixtures: str) -> EvaluationRunManifest:
+        data = dict(run["manifest"])
+        fingerprint = data.pop("manifestFingerprint", None)
+        manifest = EvaluationRunManifest.model_validate(data)
+        suite = await self.repository.get_suite(run["suite_id"], run["suite_version"])
+        if (
+            fingerprint != manifest.fingerprint()
+            or not suite
+            or (manifest.suiteId, manifest.suiteVersion, manifest.executionMode)
+            != (run["suite_id"], run["suite_version"], run["execution_mode"])
+            or suite["content_fingerprint"] != manifest.suiteFingerprint
+        ):
+            raise EvaluationConflictError("原运行的套件版本或清单指纹不一致，无法重新运行")
+        if manifest.runnerVersion == "workbench-v1" or manifest.executionMode == "experiment":
+            if manifest.deploymentFingerprint != deployment or manifest.fixtureFingerprint != fixtures:
+                raise EvaluationConflictError("部署或测试数据已更新，请使用当前环境新建评测")
+        if manifest.executionMode == "experiment":
+            bundle = await self.prompts.get_version(manifest.promptVersion)
+            config = configuration_for(Variant(modelId=manifest.modelId))
+            if manifest.promptFingerprint != bundle.fingerprint or manifest.modelConfigFingerprint != digest(config):
+                raise EvaluationConflictError("提示词或模型配置已变化，请使用当前配置新建评测")
+        if not manifest.failureCaseId:
+            from agent.evaluation.quality_loop import ensure_executable, governance
+
+            info = await governance(self.storage, manifest.suiteId, manifest.suiteVersion)
+            await ensure_executable(self.storage, manifest.suiteId, manifest.suiteVersion, info["purpose"])
+        return manifest
 
     async def capture(self, request, actor):
         report = await self.repository.get_report(request.runId)
