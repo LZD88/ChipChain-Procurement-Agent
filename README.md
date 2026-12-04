@@ -75,6 +75,8 @@ flowchart LR
 
 [完整操作手册](docs/user-guide/README.md) · [采购助手](docs/user-guide/README.md#采购助手) · [ERP 采购协同平台](docs/user-guide/README.md#erp-采购协同平台) · [Agent 观测中心](docs/user-guide/README.md#agent-观测中心) · [评测中心](docs/user-guide/README.md#评测中心) · [后端实验项目](docs/user-guide/README.md#后端实验项目)
 
+从发布版本复现比价、审批、入库和评测 Worker，见 [四仓 Release 联调复现](docs/reproduce-release.md)。
+
 ## 安装与启动
 
 使用 Python 3.11–3.13（当前验证环境为 3.12）和 Node.js。在项目根目录运行：
