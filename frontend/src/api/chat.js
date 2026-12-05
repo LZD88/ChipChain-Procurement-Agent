@@ -4,23 +4,49 @@ import { apiFetch } from './http.js'
 
 const STREAM_IDLE_TIMEOUT_MS = 100_000
 
-export function streamChat(message, threadId = null, callbacks = {}, signal = null, projectId = null) {
+export function streamChat(message, threadId = null, callbacks = {}, signal = null, projectId = null, requestId = null) {
   return requestStream('/api/chat/stream', {
-    message, thread_id: threadId, ...(threadId ? {} : { project_id: projectId })
+    message, thread_id: threadId, ...(threadId ? {} : { project_id: projectId }),
+    ...(requestId ? { request_id: requestId } : {}),
   }, threadId, callbacks, signal)
 }
 
-export function resumeChat(threadId, resumeData, callbacks = {}, signal = null) {
-  return requestStream(`/api/chat/${encodeURIComponent(threadId)}/resume`, { resume: resumeData }, threadId, callbacks, signal)
+export function resumeChat(threadId, resumeData, callbacks = {}, signal = null, requestId = null) {
+  return requestStream(`/api/chat/${encodeURIComponent(threadId)}/resume`, {
+    resume: resumeData, ...(requestId ? { request_id: requestId } : {}),
+  }, threadId, callbacks, signal)
+}
+
+export async function cancelChatRun(requestId) {
+  await apiFetch(`/api/chat-runs/${encodeURIComponent(requestId)}/cancel`, {
+    method: 'POST', signal: AbortSignal.timeout(10_000),
+  })
+}
+
+export async function getChatRunStatus(requestId, signal) {
+  const response = await apiFetch(`/api/chat-runs/${encodeURIComponent(requestId)}`, { signal, cache: 'no-store' })
+  return response.json()
+}
+
+function streamError(message, { code, recoverable = false } = {}) {
+  return Object.assign(new Error(message), { code, recoverable })
 }
 
 async function requestStream(url, body, threadId, callbacks, signal) {
   const state = { thread_id: threadId, content: '', tools: new Map() }
   const snapshot = extra => ({ thread_id: state.thread_id, content: state.content,
     tool_calls: [...state.tools.values()].map(tool => ({ ...tool })), ...extra })
-  let reader
+  let response, reader
+  const transport = new AbortController()
+  const handleOffline = () => transport.abort()
   try {
-    const response = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal })
+    if (signal?.aborted) transport.abort()
+    else signal?.addEventListener('abort', handleOffline, { once: true })
+    if (body.request_id) globalThis.addEventListener?.('offline', handleOffline)
+    response = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal: transport.signal })
+    if (body.request_id && response.headers?.get('Content-Type')?.includes('application/json')) {
+      return { run_status: await response.json() }
+    }
     const requestId = response.headers?.get('X-Request-ID')
     if (requestId) callbacks.onRequestId?.(requestId)
     reader = response.body.getReader()
@@ -100,11 +126,13 @@ async function requestStream(url, body, threadId, callbacks, signal) {
           return snapshot({ interrupted: true, interrupt_data: data })
         case 'done': {
           state.content = data.content || state.content
-          const result = snapshot({ interrupted: data.interrupted || false })
+          const result = snapshot({ interrupted: data.interrupted || false, ...(data.aborted ? { aborted: true } : {}) })
           callbacks.onDone?.(result)
           return result
         }
-        case 'error': throw new Error(data.message || '请求执行失败')
+        case 'error': throw streamError(data.message || '请求执行失败', {
+          code: data.code, recoverable: data.code === 'chat_stream_overflow',
+        })
       }
       return null
     }
@@ -119,17 +147,22 @@ async function requestStream(url, body, threadId, callbacks, signal) {
         const result = consume(line.trimEnd())
         if (result) return result
       }
-      if (done) throw new Error('连接已结束，未收到完成通知。可以重试或查看会话历史。')
+      if (done) throw streamError('连接已结束，未收到完成通知。', { recoverable: true })
     }
   } catch (error) {
-    if (error.name === 'AbortError') {
+    if (signal?.aborted || (error.name === 'AbortError' && !transport.signal.aborted)) {
       const result = snapshot({ aborted: true })
       callbacks.onDone?.(result)
       return result
     }
+    if (transport.signal.aborted || (!response && error instanceof TypeError) || (error.status >= 500 && !error.code)) {
+      error.recoverable = true
+    }
     callbacks.onError?.(error)
     throw error
   } finally {
+    signal?.removeEventListener('abort', handleOffline)
+    if (body.request_id) globalThis.removeEventListener?.('offline', handleOffline)
     if (reader) {
       await reader.cancel().catch(() => {})
       reader.releaseLock()
@@ -141,9 +174,12 @@ async function readWithIdleTimeout(reader, timeoutMs) {
   let timer
   try {
     return await Promise.race([
-      reader.read(),
+      reader.read().catch(error => {
+        if (error instanceof TypeError) error.recoverable = true
+        throw error
+      }),
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('长时间未收到处理进度，请重试；已完成的结果仍会保存在会话历史中。')), timeoutMs)
+        timer = setTimeout(() => reject(streamError('长时间未收到处理进度。', { recoverable: true })), timeoutMs)
       })
     ])
   } finally {

@@ -9,22 +9,24 @@ function deferred() {
 }
 function harness(getMessages = async () => ({ messages: [] })) {
   const calls = []
-  const request = (resuming, threadId, payload, callbacks, signal, projectId) => {
+  const stops = []
+  const request = (resuming, threadId, payload, callbacks, signal, projectId, requestId) => {
     const pending = deferred()
-    const call = { resuming, threadId, payload, callbacks, signal, projectId, ...pending }
+    const call = { resuming, threadId, payload, callbacks, signal, projectId, requestId, ...pending }
     calls.push(call)
     return pending.promise
   }
   const store = createConversations({
-    streamChat: (message, threadId, callbacks, signal, projectId) => request(false, threadId, message, callbacks, signal, projectId),
-    resumeChat: (threadId, data, callbacks, signal) => request(true, threadId, data, callbacks, signal),
+    streamChat: (message, threadId, callbacks, signal, projectId, requestId) => request(false, threadId, message, callbacks, signal, projectId, requestId),
+    resumeChat: (threadId, data, callbacks, signal, requestId) => request(true, threadId, data, callbacks, signal, null, requestId),
+    cancelChatRun: async requestId => { stops.push(requestId) },
     getMessages,
   })
   const done = (call, threadId) => {
     call.callbacks.onDone({ thread_id: threadId })
     call.resolve()
   }
-  return { store, calls, done }
+  return { store, calls, done, stops }
 }
 
 test('新建会话和切换时保留两个并行请求，迟到的会话 ID 和结果各自归属', async () => {
@@ -61,7 +63,7 @@ test('新建会话和切换时保留两个并行请求，迟到的会话 ID 和�
 })
 
 test('停止只取消所选会话，旧请求的完成或错误不影响后续一轮', async () => {
-  const { store, calls, done } = harness()
+  const { store, calls, done, stops } = harness()
   const a = store.current.value
   const first = store.send('A')
   calls[0].callbacks.onSession({ thread_id: 'a' })
@@ -69,19 +71,47 @@ test('停止只取消所选会话，旧请求的完成或错误不影响后续�
   const second = store.send('B')
   calls[1].callbacks.onSession({ thread_id: 'b' })
   await store.select('a')
-  store.stop()
-  assert.equal(calls[0].signal.aborted, true)
+  await store.stop()
+  assert.deepEqual(stops, [calls[0].requestId])
+  assert.equal(calls[0].signal.aborted, false)
   assert.equal(calls[1].signal.aborted, false)
-  const third = store.send('A 重试')
-  calls[0].callbacks.onError(new Error('旧错误'))
   calls[0].callbacks.onDone({ aborted: true })
   calls[0].resolve()
   await first
+  assert.equal(a.status, 'stopped')
+  const third = store.send('A 重试')
+  calls[0].callbacks.onError(new Error('旧错误'))
   assert.equal(a.isStreaming, true)
   assert.equal(a.messages.some(message => message.content.includes('旧错误')), false)
   done(calls[2], 'a')
   done(calls[1], 'b')
   await Promise.all([second, third])
+})
+
+test('刷新后打开会话，服务端恢复的待确认事项可以继续提交', async () => {
+  const interrupt = { thread_id: 'approval', interrupt_type: 'hitl_approval' }
+  const { store, calls, done } = harness(async () => ({ messages: [], interrupt_data: interrupt }))
+  await store.select('approval')
+  assert.deepEqual(store.current.value.interruptData, interrupt)
+  const resumed = store.resume({ decisions: [{ type: 'approve' }] })
+  assert.equal(calls[0].threadId, 'approval')
+  assert.match(calls[0].requestId, /^[0-9a-f-]{36}$/)
+  done(calls[0], 'approval')
+  await resumed
+  assert.equal(store.current.value.interruptData, null)
+})
+
+test('恢复审批临时失败后重新核对待确认事项', async () => {
+  const interrupt = { thread_id: 'approval', interrupt_type: 'hitl_approval' }
+  const { store, calls } = harness(async () => ({ messages: [], interrupt_data: interrupt }))
+  await store.select('approval')
+  const resumed = store.resume({ decisions: [{ type: 'approve' }] })
+  const failure = Object.assign(new Error('服务暂不可用'), { status: 503 })
+  calls[0].callbacks.onError(failure)
+  calls[0].reject(failure)
+  await resumed
+  assert.equal(store.current.value.status, 'waiting')
+  assert.deepEqual(store.current.value.interruptData, interrupt)
 })
 
 test('后台审批在切回后仍可恢复，审批恢复和另一个会话互不干扰', async () => {
@@ -136,7 +166,7 @@ test('慢历史响应不会覆盖另一条会话，运行中会话直接恢复�
 })
 
 test('删除和退出回收对应请求，被删除会话的迟到回调不会复活会话', async () => {
-  const { store, calls } = harness()
+  const { store, calls, stops } = harness()
   const first = store.send('A')
   calls[0].callbacks.onSession({ thread_id: 'a' })
   store.newChat()
@@ -149,6 +179,7 @@ test('删除和退出回收对应请求，被删除会话的迟到回调不会�
   assert.equal(store.find('a'), undefined)
   store.dispose()
   assert.equal(calls[1].signal.aborted, true)
+  assert.deepEqual(stops, [])
   calls.forEach(call => call.resolve())
   await Promise.all([first, second])
 })

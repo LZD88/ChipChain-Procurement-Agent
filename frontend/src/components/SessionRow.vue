@@ -16,6 +16,7 @@
       <span class="session-meta">
         <span v-if="session.running" class="session-run-status"><i aria-hidden="true"></i>运行中</span>
         <span v-else-if="session.runStatus === 'waiting'" class="session-attention">待确认</span>
+        <span v-else-if="session.runStatus === 'needs_review'" class="session-attention">结果待核对</span>
         <span v-else-if="session.unread" class="session-attention">{{ session.runStatus === 'error' ? '执行失败' : '新回复' }}</span>
         <span v-if="session.pinned" class="pinned-label">置顶</span>
         <span>{{ formatTime(session.updated_at) }}</span>

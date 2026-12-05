@@ -25,10 +25,11 @@ export async function getSessions(page = 1, limit = 20) {
  * 获取会话消息历史
  *
  * @param {string} threadId - 会话 ID
- * @returns {Promise} 返回会话消息响应 { thread_id, messages }
+ * @param {AbortSignal} [signal] - 可中止历史读取
+ * @returns {Promise} 返回会话消息和待确认事项
  */
-export async function getMessages(threadId) {
-  const response = await apiFetch(`${API_BASE}/${encodeURIComponent(threadId)}/messages`)
+export async function getMessages(threadId, signal = null) {
+  const response = await apiFetch(`${API_BASE}/${encodeURIComponent(threadId)}/messages`, { signal })
 
   return response.json()
 }

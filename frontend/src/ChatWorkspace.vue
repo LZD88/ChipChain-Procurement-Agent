@@ -74,6 +74,14 @@
         <span v-if="currentConversation.promptVersion" style="font-size:12px;color:#16866d;max-width:180px;overflow-wrap:anywhere" :title="`请求 ${currentConversation.promptVersion.request_id} · 修订 ${currentConversation.promptVersion.release_revision}`">{{ interruptData ? '审批版本' : '执行版本' }}：{{ currentConversation.promptVersion.version || '直接回复' }}</span>
       </header>
       <div v-if="currentConversation.requestSummary" class="request-usage" role="status">{{ requestUsageLabel }}</div>
+      <div v-if="currentConversation.recoveryNotice" class="recovery-notice" :class="{ 'recovery-review': currentConversation.reviewRequestId }">
+        <div role="status" class="recovery-copy">
+          <strong>{{ currentConversation.recoveryLabel }}</strong>
+          <span>{{ currentConversation.recoveryNotice }}</span>
+        </div>
+        <button v-if="currentConversation.pausedRun" type="button" class="evidence-button" @click="conversationStore.retryRecovery()">重试查询</button>
+        <button v-else-if="currentConversation.reviewRequestId" type="button" class="evidence-button" :disabled="currentConversation.loading" @click="conversationStore.acknowledgeReview()">已核对，继续会话</button>
+      </div>
       <!-- 对话区域 -->
       <ChatArea
         :key="currentConversation.key"
@@ -103,7 +111,7 @@
         @toggle-tool-calls="showToolCalls = $event"
         :key="currentConversation.key"
         v-model="currentConversation.draft"
-        :disabled="currentConversation.loading"
+        :disabled="currentConversation.loading || Boolean(currentConversation.pausedRun || currentConversation.reviewRequestId)"
         :streaming="isStreaming || isResuming"
         :show-tool-calls="showToolCalls"
         :project-name="activeProject?.name || ''"
@@ -116,6 +124,7 @@
 
 <script setup>
 import { createConversations } from './utils/conversations.js'
+import { createChatRunJournal } from './utils/chatRunJournal.js'
 import { computed, nextTick, ref, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import Sidebar from './components/Sidebar.vue'
 import ChatArea from './components/ChatArea.vue'
@@ -124,12 +133,12 @@ import InterruptBanner from './components/InterruptBanner.vue'
 const DecisionEvidencePanel = defineAsyncComponent(() => import('./components/DecisionEvidencePanel.vue'))
 const FeedbackPanel = defineAsyncComponent(() => import('./components/FeedbackPanel.vue'))
 import { feedbackQuote } from './api/feedback.js'
-import { streamChat, resumeChat } from './api/chat.js'
+import { streamChat, resumeChat, cancelChatRun, getChatRunStatus } from './api/chat.js'
 import {
   getSessions, getMessages, deleteSession, updateSession, getProjects, createProject, updateProject, deleteProject
 } from './api/history.js'
 
-defineProps({ user: { type: Object, required: true }, loggingOut: Boolean })
+const props = defineProps({ user: { type: Object, required: true }, loggingOut: Boolean })
 const locationHost = window.location.hostname
 defineEmits(['logout'])
 
@@ -159,7 +168,12 @@ function openEvidence() {
   if (decisionId) evidenceDecisionId.value = decisionId
 }
 // 每个会话持有自己的消息、请求、审批和输入草稿。
-const conversationStore = createConversations({ streamChat, resumeChat, getMessages, onSessionsChanged: loadSessions })
+let recoveryStorage
+try { recoveryStorage = window.localStorage } catch { /* 当前页面仍可重连。 */ }
+const conversationStore = createConversations({
+  streamChat, resumeChat, cancelChatRun, getChatRunStatus, getMessages,
+  runJournal: createChatRunJournal(props.user.username, recoveryStorage), onSessionsChanged: loadSessions,
+})
 const currentConversation = conversationStore.current
 const requestUsageLabel = computed(() => {
   const usage=currentConversation.value.requestSummary
@@ -169,7 +183,7 @@ const requestUsageLabel = computed(() => {
   const cost=usage.costState==='complete'?`${usage.estimatedCost.toFixed(6)} ${usage.currency}`:usage.costState==='partial'?'费用仅有部分小计':'费用未知（缺单价或用量）'
   return `${tokens} · ${cost}`
 })
-const currentThreadId = computed(() => currentConversation.value.threadId || (currentConversation.value.messages.length ? currentConversation.value.key : null))
+const currentThreadId = computed(() => currentConversation.value.threadId || (currentConversation.value.messages.length || currentConversation.value.run ? currentConversation.value.key : null))
 const messages = computed(() => currentConversation.value.messages)
 const isStreaming = computed(() => currentConversation.value.isStreaming)
 const isResuming = computed(() => currentConversation.value.isResuming)
@@ -182,7 +196,7 @@ const activeProject = computed(() => projects.value.find(project => project.proj
 const displaySessions = computed(() => {
   const rows = sessions.value.map(session => ({ ...session }))
   for (const state of conversationStore.conversations.values()) {
-    if (!state.messages.length) continue
+    if (!state.messages.length && !state.run && !state.recoveryNotice) continue
     const threadId = state.threadId || state.key
     let row = rows.find(session => session.thread_id === threadId)
     if (!row) {
@@ -297,6 +311,7 @@ function handleViewportResize() {
  */
 onMounted(async () => {
   window.addEventListener('resize', handleViewportResize)
+  void conversationStore.restorePending()
   await loadSessions()
 })
 onBeforeUnmount(conversationStore.dispose)
@@ -495,6 +510,10 @@ function handleResume(data) { return conversationStore.resume(data) }
 .workspace-icon-button svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .header-new-chat { margin-left: auto; }
 .evidence-button { border: 1px solid var(--color-primary-line); border-radius: 8px; background: var(--color-bg-secondary); color: var(--color-primary); padding: 7px 10px; cursor: pointer; font-size: 12px; }
+.recovery-notice { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; padding: 10px var(--conversation-gutter); background: var(--color-primary-soft); border-bottom: 1px solid var(--color-primary-line); color: var(--color-text-secondary); font-size: 13px; }
+.recovery-review { background: #fff5e6; border-bottom-color: #e5c691; color: #684a25; }
+.recovery-copy { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.recovery-copy strong { color: var(--color-text); }
 .sidebar-backdrop { display: none; }
 :global(html.resizing-sidebar), :global(html.resizing-sidebar *) { cursor: col-resize !important; user-select: none !important; }
 @media (max-width: 760px) {

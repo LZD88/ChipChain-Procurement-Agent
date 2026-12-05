@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { streamChat, resumeChat } from './chat.js'
+import { streamChat, resumeChat, cancelChatRun } from './chat.js'
 import { createToolCallbacks } from '../utils/toolCalls.js'
 
 function streamResponse(events) {
@@ -18,6 +18,22 @@ const args = (id, value) => ({ type: 'tool_args', tool_call_id: id, args: value,
 const result = (id, text, status = 'done') => ({ type: 'tool_result', tool_call_id: id, tool_name: 'ls', text, tool_status: status })
 const end = id => ({ type: 'tool_end', tool_call_id: id })
 const done = { type: 'done', thread_id: 'test-thread', content: '完成' }
+
+test('发送和主动停止使用同一个请求编号，停止结果由流式事件确认', async t => {
+  const id = '0898a2ba-db87-4202-8ca2-31c780c52ee1'
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    calls.push({ url, options })
+    if (url.endsWith('/cancel')) return new Response(null, { status: 202 })
+    return streamResponse([{ type: 'done', aborted: true }])
+  })
+  await cancelChatRun(id)
+  const result = await streamChat('查询库存', null, {}, null, null, id)
+  assert.equal(calls[0].url, `/api/chat-runs/${id}/cancel`)
+  assert.equal(calls[0].options.method, 'POST')
+  assert.equal(JSON.parse(calls[1].options.body).request_id, id)
+  assert.equal(result.aborted, true)
+})
 
 test('请求版本事件按原样交给会话，直接回复允许版本为空', async t => {
   const versions = []
