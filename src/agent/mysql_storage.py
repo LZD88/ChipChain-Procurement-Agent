@@ -114,6 +114,18 @@ class CompatibleAIOMySQLSaver(AIOMySQLSaver):
                 await cur.execute("INSERT INTO checkpoint_migrations (v) VALUES (%s)", (v,))
 
 
+_CHAT_RUN_LEASE_COLUMNS = {
+    "execution_phase": "VARCHAR(16) NULL",
+    "lease_token": "CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    "lease_expires_at": "DATETIME(6) NULL",
+    "recovery_input": "JSON NULL",
+    "diagnostic_id": "CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    "prompt_request_id": "CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NULL",
+    "result_status": "VARCHAR(16) NULL",
+}
+_CHAT_RUN_RECOVERY_INDEX = "idx_chat_run_recovery (status, lease_expires_at, updated_at)"
+
+
 APPLICATION_DDL = {
     "app_users": """CREATE TABLE IF NOT EXISTS app_users (
         username VARCHAR(32) NOT NULL PRIMARY KEY,
@@ -147,6 +159,21 @@ APPLICATION_DDL = {
         INDEX idx_thread_user (user_id, pinned, created_at),
         INDEX idx_thread_project (project_id),
         FOREIGN KEY (user_id) REFERENCES app_users(username) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
+    "chat_runs": f"""CREATE TABLE IF NOT EXISTS chat_runs (
+        user_id VARCHAR(32) NOT NULL,
+        request_id CHAR(36) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        kind ENUM('chat', 'resume') NOT NULL,
+        thread_id VARCHAR(150) NULL,
+        request_hash CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+        status VARCHAR(32) NOT NULL,
+        created_at DATETIME(6) NOT NULL,
+        updated_at DATETIME(6) NOT NULL,
+        {', '.join(f'{name} {definition}' for name, definition in _CHAT_RUN_LEASE_COLUMNS.items())},
+        PRIMARY KEY (user_id, request_id),
+        INDEX {_CHAT_RUN_RECOVERY_INDEX},
+        FOREIGN KEY (user_id) REFERENCES app_users(username) ON DELETE CASCADE,
+        FOREIGN KEY (thread_id) REFERENCES chat_threads(thread_id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "session_display_messages": """CREATE TABLE IF NOT EXISTS session_display_messages (
         thread_id VARCHAR(150) NOT NULL,
@@ -398,6 +425,32 @@ async def _ensure_application_tables(cur):
     await ensure_execution_generations(cur)
 
 
+async def _ensure_chat_run_lease_columns(cur):
+    # A named lock also covers an ALTER interrupted after MySQL commits the DDL.
+    lock_name = "SHA2(CONCAT(DATABASE(), ':chat-runs-schema'), 256)"
+    await cur.execute(f"SELECT GET_LOCK({lock_name}, 10) AS acquired")
+    if not (await cur.fetchone())["acquired"]:
+        raise RuntimeError("chat_runs schema migration is busy")
+    try:
+        await cur.execute(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
+            "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_runs'"
+        )
+        columns = {row["COLUMN_NAME"] for row in await cur.fetchall()}
+        missing = [f"ADD COLUMN {name} {definition}" for name, definition in _CHAT_RUN_LEASE_COLUMNS.items()
+                   if name not in columns]
+        await cur.execute(
+            "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'chat_runs' AND INDEX_NAME = 'idx_chat_run_recovery'"
+        )
+        if await cur.fetchone() is None:
+            missing.append(f"ADD INDEX {_CHAT_RUN_RECOVERY_INDEX}")
+        if missing:
+            await cur.execute("ALTER TABLE chat_runs " + ", ".join(missing))
+    finally:
+        await cur.execute(f"SELECT RELEASE_LOCK({lock_name})")
+
+
 def _json_default(value):
     if isinstance(value, (date, datetime)):
         return value.isoformat()
@@ -453,7 +506,7 @@ class MySQLStorage:
                 raise
 
     async def _upgrade_application_schema(self, cur):
-        """为已有本地数据库补充会话项目、标题与置顶字段。"""
+        """Apply additive upgrades to existing conversation storage."""
         await cur.execute(
             "SELECT COLUMN_NAME FROM information_schema.COLUMNS "
             "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'chat_threads'"
@@ -467,6 +520,7 @@ class MySQLStorage:
         for name, ddl in additions.items():
             if name not in columns:
                 await cur.execute(ddl)
+        await _ensure_chat_run_lease_columns(cur)
 
     async def _apply_bootstrap_capabilities(self, cur):
         for username, capabilities in bootstrap_grants_from_env().items():
@@ -629,7 +683,11 @@ class MySQLStorage:
                           "session_display_messages", "chat_threads"):
                 await cur.execute(f"DELETE FROM {table} WHERE thread_id = %s", (thread_id,))
 
-    async def save_display_messages(self, thread_id, messages):
+    async def save_display_messages(self, thread_id, messages, *, cur=None):
+        if cur is None:
+            async with self.cursor(transaction=True) as own_cursor:
+                await self.save_display_messages(thread_id, messages, cur=own_cursor)
+            return
         now = datetime.now(timezone.utc).replace(tzinfo=None)
         rows = []
         for index, original in enumerate(messages):
@@ -641,17 +699,15 @@ class MySQLStorage:
             rows.append((thread_id, index, json.dumps(
                 msg, ensure_ascii=False, default=_json_default,
             ), now))
-        # If an insert fails, the previous history remains intact.
-        async with self.cursor(transaction=True) as cur:
-            await cur.execute(
-                "DELETE FROM session_display_messages WHERE thread_id = %s", (thread_id,),
+        await cur.execute(
+            "DELETE FROM session_display_messages WHERE thread_id = %s", (thread_id,),
+        )
+        if rows:
+            await cur.executemany(
+                "INSERT INTO session_display_messages "
+                "(thread_id, message_index, message, updated_at) VALUES (%s, %s, %s, %s)",
+                rows,
             )
-            if rows:
-                await cur.executemany(
-                    "INSERT INTO session_display_messages "
-                    "(thread_id, message_index, message, updated_at) VALUES (%s, %s, %s, %s)",
-                    rows,
-                )
 
     async def get_display_messages(self, thread_id):
         async with self.cursor() as cur:
@@ -774,14 +830,22 @@ class MySQLStorage:
             )
             return await cur.fetchone() is not None
 
-    async def register_thread(self, thread_id, user_id, project_id=None):
-        if project_id is not None and not await self.project_belongs_to(project_id, user_id):
-            raise ValueError("项目不存在或不属于当前用户")
-        async with self.cursor() as cur:
+    async def register_thread(self, thread_id, user_id, project_id=None, *, cur=None):
+        if cur is None:
+            async with self.cursor(transaction=True) as cur:
+                await self.register_thread(thread_id, user_id, project_id, cur=cur)
+            return
+        if project_id is not None:
             await cur.execute(
-                "INSERT INTO chat_threads (thread_id, user_id, project_id, created_at) "
-                "VALUES (%s, %s, %s, UTC_TIMESTAMP(6))", (thread_id, user_id, project_id),
+                "SELECT 1 FROM chat_projects WHERE project_id = %s AND user_id = %s FOR SHARE",
+                (project_id, user_id),
             )
+            if await cur.fetchone() is None:
+                raise ValueError("项目不存在或不属于当前用户")
+        await cur.execute(
+            "INSERT INTO chat_threads (thread_id, user_id, project_id, created_at) "
+            "VALUES (%s, %s, %s, UTC_TIMESTAMP(6))", (thread_id, user_id, project_id),
+        )
 
     async def thread_belongs_to(self, thread_id, user_id):
         async with self.cursor() as cur:
