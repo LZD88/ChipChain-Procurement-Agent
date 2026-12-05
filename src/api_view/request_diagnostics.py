@@ -1,4 +1,4 @@
-"""Pure ASGI wrapper: finalizes after the complete stream, including disconnects."""
+"""Measure each request until its chat execution or HTTP response finishes."""
 import asyncio
 from agent.diagnostics import RequestDiagnostic, CURRENT_DIAGNOSTIC
 from agent.prompt_releases.usage import CURRENT_USAGE
@@ -13,9 +13,24 @@ class RequestDiagnosticsMiddleware:
             return await self.app(scope,receive,send)
         diagnostic = RequestDiagnostic()
         if path.endswith("/resume"): diagnostic.route = "resume"
-        scope.setdefault("state",{})["diagnostic"] = diagnostic
+        state = scope.setdefault("state", {})
+        state["diagnostic"] = diagnostic
         diagnostic_token = CURRENT_DIAGNOSTIC.set(diagnostic)
         usage_token = CURRENT_USAGE.set(diagnostic.usage)
+
+        def finish_diagnostic():
+            if not diagnostic.owner:
+                return
+            try:
+                summary = diagnostic.finish()
+                writer = getattr(scope["app"].state, "diagnostic_store", None) if scope.get("app") else None
+                if writer:
+                    writer.submit(summary)
+            except Exception:
+                DIAGNOSTIC_WRITES.labels("finalize_failed").inc()
+
+        state["finish_request_diagnostic"] = finish_diagnostic
+
         async def observed_send(message):
             if message["type"] == "http.response.start":
                 message = {**message,"headers":[*message.get("headers",[]),(b"x-request-id",diagnostic.request_id.encode())]}
@@ -26,20 +41,17 @@ class RequestDiagnosticsMiddleware:
         try:
             await self.app(scope,receive,observed_send)
         except asyncio.CancelledError:
-            diagnostic.outcome = "cancelled"
+            if not state.get("request_diagnostic_deferred"):
+                diagnostic.outcome = "cancelled"
             raise
         except Exception:
-            diagnostic.outcome = "failure"
+            if not state.get("request_diagnostic_deferred"):
+                diagnostic.outcome = "failure"
             raise
         finally:
             try:
-                if diagnostic.owner:
-                    try:
-                        summary = diagnostic.finish()
-                        writer = getattr(scope.get("app",None).state,"diagnostic_store",None) if scope.get("app") else None
-                        if writer: writer.submit(summary)
-                    except Exception:
-                        DIAGNOSTIC_WRITES.labels("finalize_failed").inc()
+                if not state.get("request_diagnostic_deferred"):
+                    finish_diagnostic()
             finally:
                 CURRENT_USAGE.reset(usage_token)
                 CURRENT_DIAGNOSTIC.reset(diagnostic_token)

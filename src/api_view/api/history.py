@@ -10,8 +10,9 @@ import uuid
 from typing import Any, List
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
+from agent.decision_repository import DecisionRepository
 from agent.schema import (
     Session,
     SessionListResponse,
@@ -23,6 +24,7 @@ from agent.schema import (
     SessionUpdateRequest,
 )
 from api_view.agent_loader import agent_loader
+from api_view.api.chat import approval_action_identity
 from api_view.auth import require_same_origin_request, require_thread, require_user
 from agent.mysql_storage import mysql_storage
 from agent.prompt_releases.repository import PromptRepository, enabled as releases_enabled
@@ -230,6 +232,43 @@ def serialize_messages_from_checkpoint(messages: list) -> list:
     return result
 
 
+async def _pending_interrupt_data(thread_id: str, user_id: str, *, storage=None) -> dict | None:
+    interrupts = await agent_loader.get_pending_interrupts(thread_id)
+    if len(interrupts) != 1 or not isinstance(interrupts[0].value, dict):
+        return None
+    value = interrupts[0].value
+    event = {"type": "interrupt", "thread_id": thread_id}
+    if value.get("type") == "order_info_request":
+        missing_fields, collected_data = value.get("missing_fields"), value.get("collected_data")
+        if not isinstance(missing_fields, str) or not isinstance(collected_data, str):
+            return None
+        return {
+            **event, "interrupt_type": "order_info_supplement",
+            "missing_fields": missing_fields, "collected_data": collected_data,
+        }
+
+    actions = value.get("action_requests")
+    if not isinstance(actions, list) or not 1 <= len(actions) <= 20:
+        return None
+    expected = []
+    for index, action in enumerate(actions):
+        approval = approval_action_identity(action, thread_id, index) if isinstance(action, dict) else None
+        if approval is None:
+            return None
+        expected.append((approval["decision_id"], approval["approval_id"]))
+    pending = await DecisionRepository(storage if storage is not None else mysql_storage).pending_approvals_for_thread(
+        thread_id, user_id, limit=len(actions),
+    )
+    # Use the same approval order as the resume endpoint. Historical or resolved
+    # approval records must not drive the current checkpoint's actions.
+    if expected != [(row["decision_id"], row["payload"].get("approvalRequestId")) for row in pending]:
+        return None
+    return {
+        **event, "interrupt_type": "hitl_approval", "action_requests": actions,
+        "review_configs": value.get("review_configs", []),
+    }
+
+
 # ============================================================
 # API 路由
 # ============================================================
@@ -308,7 +347,7 @@ async def get_sessions(
 
 
 @router.get("/history/{thread_id}/messages", response_model=SessionMessagesResponse)
-async def get_session_messages(thread_id: str, user_id: str = Depends(require_thread)):
+async def get_session_messages(thread_id: str, response: Response, user_id: str = Depends(require_thread)):
     """
     获取会话消息历史
 
@@ -343,10 +382,12 @@ async def get_session_messages(thread_id: str, user_id: str = Depends(require_th
             )
             message_list.append(message)
 
+        response.headers["Cache-Control"] = "no-store"
         return SessionMessagesResponse(
             thread_id=thread_id,
             messages=message_list,
             prompt_version=await PromptRepository(mysql_storage).binding(thread_id) if releases_enabled() else None,
+            interrupt_data=await _pending_interrupt_data(thread_id, user_id),
         )
 
     except Exception as e:

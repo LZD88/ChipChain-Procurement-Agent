@@ -126,7 +126,7 @@ class PromptRepository:
                     row[key[:-5]] = decode(row.pop(key))
         return rows
 
-    async def admit(self, thread, user, route, *, resume=False, legacy=False):
+    async def admit(self, thread, user, route, *, resume=False, legacy=False, attach_request=None):
         request_id = str(uuid4())
         async with self.storage.cursor(transaction=True) as cur:
             state = await self.state(cur=cur, lock=True)
@@ -169,6 +169,8 @@ class PromptRepository:
             sample = {"assignment": binding, "timingScope": "stream_excluding_input_guard", "usageState": "unavailable"}
             await cur.execute("INSERT INTO prompt_request_samples(request_id,thread_id,version,release_id,revision,cohort,route,status,sample_json) VALUES(%s,%s,%s,%s,%s,%s,%s,'admitted',%s)",
                               (request_id, thread, snapshot.version if snapshot else None, state["releaseId"], state["revision"], cohort, route, canonical(sample)))
+            if attach_request is not None and not await attach_request(cur, request_id):
+                raise ReleaseConflict("请求已失去执行权，请查看最新状态。")
         return {"requestId": request_id, "snapshot": snapshot, "releaseId": state["releaseId"], "revision": state["revision"], "cohort": cohort}
 
     async def finalize(self, admission, status, data):

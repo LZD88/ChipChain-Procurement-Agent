@@ -6,6 +6,7 @@
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+from uuid import UUID
 
 from pydantic import Field, BaseModel
 
@@ -30,6 +31,7 @@ class ChatRequest(BaseModel):
     message: str = Field(..., description="用户消息")
     thread_id: Optional[str] = Field(None, description="会话 ID，为空则创建新会话")
     project_id: Optional[str] = Field(None, max_length=64, description="新会话所属项目；已有会话忽略此字段")
+    request_id: UUID | None = Field(None, description="同一条发送请求重试时使用的 UUID")
     model_config = {"extra": "forbid"}  # 用户身份仅从登录会话读取。
 
 
@@ -110,6 +112,7 @@ class SessionMessagesResponse(BaseModel):
     thread_id: str = Field(..., description="会话 ID")
     messages: List[Message] = Field(default_factory=list, description="消息列表")
     prompt_version: dict | None = None
+    interrupt_data: dict | None = None
 
 
 class DeleteSessionResponse(BaseModel):

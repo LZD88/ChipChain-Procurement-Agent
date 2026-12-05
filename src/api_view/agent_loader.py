@@ -15,7 +15,9 @@ from dataclasses import dataclass
 from datetime import datetime
 from deepagents import DeepAgentState
 from langchain_core.messages import AIMessage
+from langgraph.checkpoint.base import PendingWrite
 from langgraph.graph import StateGraph, START, END
+from langgraph.types import Interrupt
 
 from agent.main_agent import create_main_agent, precompute_agent_context, PrecomputedContext, agent_fingerprint
 from agent.backends import sandbox_manager
@@ -171,13 +173,34 @@ class AgentLoader:
         tool = next((candidate for candidate in tools if candidate.name == "procurement_compare"), None)
         return build_standard_quote_graph(tool, quote, checkpointer=mysql_storage.checkpointer)
 
-    async def has_pending_interrupt(self, thread_id):
-        """Do not replace an interrupted graph with a different request path."""
+    async def _checkpoint_pending_writes(self, thread_id: str) -> list[PendingWrite]:
         checkpoint = await mysql_storage.checkpointer.aget_tuple(self.create_config(thread_id))
-        return bool(checkpoint and any(
-            # Stored checkpoint channel; inspecting it requires no sandbox graph.
-            channel == "__interrupt__" for _task, channel, _value in checkpoint.pending_writes or []
-        ))
+        return (checkpoint.pending_writes or []) if checkpoint else []
+
+    async def pending_checkpoint_id(self, thread_id: str) -> str | None:
+        checkpoint = await mysql_storage.checkpointer.aget_tuple(self.create_config(thread_id))
+        if checkpoint and any(channel == "__interrupt__" for _, channel, _ in checkpoint.pending_writes or []):
+            return checkpoint.config["configurable"]["checkpoint_id"]
+        return None
+
+    async def has_pending_interrupt(self, thread_id: str) -> bool:
+        """Do not replace an interrupted graph with a different request path."""
+        return any(
+            channel == "__interrupt__" for _, channel, _ in await self._checkpoint_pending_writes(thread_id)
+        )
+
+    async def get_pending_interrupts(self, thread_id: str, *, request_id: str | None = None) -> list[Interrupt]:
+        """Read the current interrupt values without preparing the sandbox graph."""
+        checkpoint = await mysql_storage.checkpointer.aget_tuple(self.create_config(thread_id))
+        if not checkpoint or (request_id is not None and checkpoint.metadata.get("chatRunId") != request_id):
+            return []
+        writes = checkpoint.pending_writes or []
+        return [
+            interrupt
+            for _, channel, values in writes
+            if channel == "__interrupt__" and isinstance(values, (tuple, list))
+            for interrupt in values if isinstance(interrupt, Interrupt)
+        ]
 
     async def _build_user_graph(self, user_id, sandbox_backend):
         """Compile only after acquiring a compatible sandbox for this user."""
