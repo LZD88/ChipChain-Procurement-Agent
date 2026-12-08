@@ -14,7 +14,6 @@ from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
 from agent.decision_repository import DecisionRepository
 from agent.schema import (
-    Session,
     SessionListResponse,
     SessionMessagesResponse,
     DeleteSessionResponse,
@@ -23,6 +22,7 @@ from agent.schema import (
     ProjectUpdateRequest,
     SessionUpdateRequest,
 )
+from agent.session_listing import list_sessions
 from api_view.agent_loader import agent_loader
 from api_view.api.chat import approval_action_identity
 from api_view.auth import require_same_origin_request, require_thread, require_user
@@ -281,64 +281,12 @@ async def get_sessions(
 ):
     """获取会话列表"""
     try:
-        all_thread_ids = await agent_loader.get_all_thread_ids(user_id)
-        metadata = await mysql_storage.get_thread_metadata(user_id)
-
-        sessions = []
-        for thread_id in all_thread_ids:
-            try:
-                # 优先读取流式过程中保存的完整展示消息（含子代理消息），
-                # 缺失时回退到 checkpoint 序列化（兼容旧会话数据）。
-                serialized = await agent_loader.get_display_messages(thread_id)
-                if not serialized:
-                    messages = await agent_loader.get_current_messages(thread_id)
-                    serialized = serialize_messages_from_checkpoint(messages)
-
-                # 兼容修复前遗留的空记录：没有用户消息也没有 checkpoint 的会话不展示。
-                if not serialized:
-                    continue
-
-                first_user_msg = next(
-                    (m for m in serialized if m.get("role") == "user"),
-                    None
-                )
-                if first_user_msg:
-                    first_content = first_user_msg.get("content", "") or ""
-                    title = first_content[:50] if first_content else "新会话"
-                    if len(first_content) > 50:
-                        title += "..."
-                else:
-                    title = "新会话"
-
-                message_count = len(serialized)
-                updated_at = await agent_loader.get_session_updated_at(thread_id)
-
-                thread_meta = metadata.get(thread_id, {})
-                sessions.append(Session(
-                    thread_id=thread_id,
-                    title=thread_meta.get("custom_title") or title,
-                    created_at=thread_meta.get("created_at") or updated_at,
-                    updated_at=updated_at,
-                    message_count=message_count,
-                    project_id=thread_meta.get("project_id"),
-                    pinned=bool(thread_meta.get("pinned", False)),
-                ))
-            except Exception:
-                logger.warning("跳过无法读取的会话：thread=%s", thread_id, exc_info=True)
-                continue
-
-        sessions.sort(key=lambda x: (x.pinned, x.updated_at), reverse=True)
-
-        total = len(sessions)
-        start = (page - 1) * limit
-        end = start + limit
-        paginated_sessions = sessions[start:end]
-
-        return SessionListResponse(
-            sessions=paginated_sessions,
-            total=total,
+        return await list_sessions(
+            mysql_storage,
+            user_id,
             page=page,
-            limit=limit
+            limit=limit,
+            serialize_messages=serialize_messages_from_checkpoint,
         )
 
     except Exception as e:

@@ -20,6 +20,7 @@ from dotenv import load_dotenv
 from agent.evaluation.triage import DDL as EVALUATION_ANNOTATION_DDL
 
 from agent.authorization import bootstrap_grants_from_env, validate_capability
+from agent.session_listing import CHECKPOINT_SUMMARY_DDL
 
 from langgraph.checkpoint.mysql.aio import AIOMySQLSaver
 
@@ -187,6 +188,7 @@ APPLICATION_DDL = {
         updated_at DATETIME(6) NOT NULL,
         PRIMARY KEY (thread_id, message_index)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
+    "session_checkpoint_summaries": CHECKPOINT_SUMMARY_DDL,
     "sandbox_registry": """CREATE TABLE IF NOT EXISTS sandbox_registry (
         user_id VARCHAR(150) NOT NULL PRIMARY KEY,
         sandbox_id VARCHAR(255) NOT NULL,
