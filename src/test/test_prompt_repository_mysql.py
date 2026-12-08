@@ -87,6 +87,25 @@ async def test_request_attribution_approval_and_finalization(prompt_db):
 
 
 @pytest.mark.asyncio
+async def test_registering_context_candidate_keeps_active_and_pending_versions(prompt_db):
+    from agent.prompt_releases.cli import register_context_candidate
+
+    repo = PromptRepository(prompt_db)
+    active = await repo.initialize("alice")
+    await prompt_db.register_thread("existing-approval", "alice")
+    admitted = await repo.admit("existing-approval", "alice", "sandbox")
+    await repo.finalize(admitted, "interrupted", {})
+
+    candidate = await register_context_candidate(repo, "alice")
+    assert candidate["version"] == "builtin-v2"
+    assert candidate == await register_context_candidate(repo, "alice")
+    assert candidate["fingerprint"] != admitted["snapshot"].fingerprint
+    assert (await repo.state()) == active
+    resumed = await repo.admit("existing-approval", "alice", "sandbox", resume=True)
+    assert resumed["snapshot"].fingerprint == admitted["snapshot"].fingerprint
+
+
+@pytest.mark.asyncio
 async def test_concurrent_admission_and_legacy_assignment(prompt_db):
     repo = PromptRepository(prompt_db)
     await repo.initialize('alice')

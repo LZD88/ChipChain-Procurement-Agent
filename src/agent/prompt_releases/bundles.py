@@ -68,7 +68,7 @@ class PromptBundleSnapshot:
                 "roleFingerprints": {role: digest(text) for role, text in self.entries}}
 
 
-def builtin_bundle():
+def builtin_bundle(version: str = "builtin-v1") -> PromptBundleSnapshot:
     # Read string literals without importing config.py (which constructs network clients).
     root = Path(__file__).resolve().parents[1]
     def literal(path, name):
@@ -79,7 +79,11 @@ def builtin_bundle():
     names = ("system_prompt", "PROCUREMENT_ANALYST_PROMPT", "PROCUREMENT_ORDER_PROMPT", "PROCUREMENT_ORCHESTRATOR_PROMPT")
     roles = {role: literal(root / "memory/prompts.py", name) for role, name in zip(ROLES, names)}
     roles["lightweight"] = literal(root / "lightweight_agent.py", "LIGHTWEIGHT_PROMPT")
-    return PromptBundleSnapshot.create("builtin-v1", roles)
+    if version == "builtin-v2":
+        roles["main"] = literal(root / "memory/prompts.py", "CURRENT_MAIN_PROMPT")
+    elif version != "builtin-v1":
+        raise ValueError("未知内置提示词版本")
+    return PromptBundleSnapshot.create(version, roles)
 
 
 def bundle_diff(before, after):

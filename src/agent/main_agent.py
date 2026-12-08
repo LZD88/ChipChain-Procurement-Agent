@@ -46,10 +46,10 @@ from agent.config import (
     SUMMARY_MODEL,
 )
 from agent.memory.prompts import (
+    CURRENT_MAIN_PROMPT,
     PROCUREMENT_ANALYST_PROMPT,
     PROCUREMENT_ORCHESTRATOR_PROMPT,
     PROCUREMENT_ORDER_PROMPT,
-    system_prompt,
 )
 from agent.middleware_config import (
     create_analyst_middleware,
@@ -98,7 +98,7 @@ def agent_fingerprint(precomputed):
             tools.append((tool.name, tool.description, tool.args))
     payload = {
         "prompts": {name: getattr(prompts, name) for name in
-                    ("system_prompt", "PROCUREMENT_ANALYST_PROMPT", "PROCUREMENT_ORDER_PROMPT", "PROCUREMENT_ORCHESTRATOR_PROMPT")},
+                    ("CURRENT_MAIN_PROMPT", "PROCUREMENT_ANALYST_PROMPT", "PROCUREMENT_ORDER_PROMPT", "PROCUREMENT_ORCHESTRATOR_PROMPT")},
         "agents": LOCAL_AGENTS_MD.read_text(encoding="utf-8"),
         "models": models, "tools": tools, "precomputed_generation": id(precomputed),
         "tool_registration": [web_search.name, request_order_info.name,
@@ -255,7 +255,7 @@ async def create_main_agent(
     agent_graph = build_procurement_graph(
         factory=create_deep_agent,
         model=MAIN_MODEL,
-        system_prompt=prompt_snapshot.prompt("main") if prompt_snapshot else system_prompt,
+        system_prompt=prompt_snapshot.prompt("main") if prompt_snapshot else CURRENT_MAIN_PROMPT,
         skills=["/skills/main/"],
         memory=[AGENTS_MD_FILENAME],
         tools=[web_search, assign_skill, download_sandbox_file, *preferences_tools],
