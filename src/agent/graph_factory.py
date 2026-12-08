@@ -4,6 +4,8 @@ Keep the SDK's filesystem, offload, summarization and interrupt/resume machinery
 Only replace its verbose generic descriptions and redundant discovery instructions.
 Prompt bundles remain immutable and are passed through in full.
 """
+from pathlib import Path
+
 from deepagents import create_deep_agent
 from deepagents.middleware.filesystem import FilesystemMiddleware
 from deepagents.middleware.memory import MemoryMiddleware
@@ -14,6 +16,7 @@ from agent.middlewares.business_tool_selection import BusinessToolSelectionMiddl
 from agent.middlewares.business_result import BusinessResultMiddleware
 
 
+AGENT_RULES_FILE = Path(__file__).with_name("memory") / "AGENTS.md"
 FILE_DESCRIPTIONS = {
     "ls": "列出绝对路径下的目录。技能索引已提供时无需重复扫描。",
     "read_file": "读取绝对路径文件，offset/limit 分页；完整技能可用 limit=1000。",
@@ -54,13 +57,21 @@ def _skill_middleware(backend, sources):
 def build_procurement_graph(*, factory=None, role="main", **dependencies):
     backend = dependencies["backend"]
     model = dependencies["model"]
+    prompt = dependencies["system_prompt"] + "\n" + EXECUTION_GUIDANCE
     # SDK overrides match middleware names, leaving offload, automatic summary,
     # checkpoints, business tools and caller-supplied safety middleware intact.
     middleware = [_file_middleware(backend), BusinessToolSelectionMiddleware(), BusinessResultMiddleware(role)]
     if dependencies.get("skills"):
         middleware.append(_skill_middleware(backend, dependencies["skills"]))
-    if dependencies.get("memory"):
-        middleware.append(MemoryMiddleware(backend=backend, sources=dependencies["memory"],
+    memory_sources = dependencies.get("memory")
+    if memory_sources:
+        if "/AGENTS.md" in memory_sources:
+            # Deploy rules with the graph. Checkpoints may still hold an older
+            # sandbox copy, so only user memory should come from that state.
+            prompt += "\n\n" + AGENT_RULES_FILE.read_text(encoding="utf-8").strip()
+            memory_sources = [source for source in memory_sources if source != "/AGENTS.md"]
+            dependencies["memory"] = memory_sources
+        middleware.append(MemoryMiddleware(backend=backend, sources=memory_sources,
                                            system_prompt=MEMORY_GUIDANCE, add_cache_control=True))
     if dependencies.get("subagents"):
         prepared = []
@@ -78,7 +89,6 @@ def build_procurement_graph(*, factory=None, role="main", **dependencies):
             prepared.append(role)
         middleware.append(SubAgentMiddleware(backend=backend, subagents=prepared,
             task_description="委派一次专业任务，description 包含目标、偏好和原始需求；等待结果后汇总。可用角色：\n{available_agents}"))
-    prompt = dependencies["system_prompt"]
-    dependencies["system_prompt"] = prompt + "\n" + EXECUTION_GUIDANCE
+    dependencies["system_prompt"] = prompt
     dependencies["middleware"] = [*middleware, *dependencies.get("middleware", [])]
     return (factory or create_deep_agent)(**dependencies)

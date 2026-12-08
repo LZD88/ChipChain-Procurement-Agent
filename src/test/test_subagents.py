@@ -9,9 +9,12 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
 
+from deepagents.backends import StateBackend
 from deepagents.backends.protocol import (
     ExecuteResponse, FileDownloadResponse, FileUploadResponse, LsResult, SandboxBackendProtocol,
 )
+from deepagents.backends.utils import create_file_data
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.tools import StructuredTool
@@ -138,6 +141,49 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
             result = await graph.ainvoke({"messages": [("user", text)]}, config, context=context)
         human = [message.content for message in result["messages"] if message.type == "human"]
         self.assertEqual(human, ["查询库存", "分析采购", "你好", "P95是啥"])
+
+    async def test_existing_thread_uses_deployed_rules_and_keeps_history(self):
+        from agent.graph_factory import build_procurement_graph
+
+        prompts = []
+
+        class CapturePrompt(BaseCallbackHandler):
+            def on_chat_model_start(self, serialized, messages, **kwargs):
+                prompts.extend(message.text for group in messages for message in group if message.type == "system")
+
+        backend = StateBackend()
+        dependencies = {
+            "model": self.model,
+            "backend": backend,
+            "system_prompt": "采购测试助手",
+            "memory": ["/AGENTS.md", "/preferences.md"],
+            "checkpointer": self.storage.checkpointer,
+        }
+        config = {"configurable": {"thread_id": "rules-upgrade"}, "callbacks": [CapturePrompt()]}
+        original = main_agent.create_deep_agent(**dependencies)
+        await original.ainvoke({
+            "messages": [("user", "第一轮采购需求")],
+            "files": {
+                "/AGENTS.md": create_file_data("legacy-rule-fixture"),
+                "/preferences.md": create_file_data("preference-fixture"),
+            },
+        }, config)
+        self.assertIn("legacy-rule-fixture", prompts[-1])
+
+        with TemporaryDirectory() as directory:
+            rules = Path(directory) / "AGENTS.md"
+            rules.write_text("deployed-rule-fixture", encoding="utf-8")
+            with patch("agent.graph_factory.AGENT_RULES_FILE", rules):
+                updated = build_procurement_graph(**dependencies)
+
+        result = await updated.ainvoke({"messages": [("user", "补充采购条件")]}, config)
+        self.assertIn("deployed-rule-fixture", prompts[-1])
+        self.assertNotIn("legacy-rule-fixture", prompts[-1])
+        self.assertIn("preference-fixture", prompts[-1])
+        self.assertEqual(
+            [message.content for message in result["messages"] if message.type == "human"],
+            ["第一轮采购需求", "补充采购条件"],
+        )
 
     async def test_requests_keep_separate_backends_and_subagent_settings(self):
         _, first, first_sandbox = await self.create_graph("first-user")
