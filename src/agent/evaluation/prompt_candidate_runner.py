@@ -230,6 +230,10 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
     assert_isolated_environment(environment)
     _suite, fixtures = load_default_inputs()
     fixture = {**fixtures["successful-recommendation"], "downstreamUnavailable": scenario.fixture.get("downstreamUnavailable", False)}
+    follow_up = scenario.fixture.get("case") == "order-follow-up"
+    if follow_up:
+        # Both proposed quantities must fit within the same test budget.
+        fixture["parts"] = [{**part, "purchasePrice": 12} for part in fixture["parts"]]
     business = IsolatedBusinessTools(fixture)
     tools = business.tools()
     role = scenario.fixture["role"]
@@ -248,10 +252,16 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
         initial["files"] = {"/skills/" + p.relative_to(skill_root).as_posix(): create_file_data(p.read_text(encoding="utf-8"))
                             for p in skill_root.rglob("*") if skill_variant == "current" and p.is_file() and p.suffix in {".md", ".yaml", ".json", ".py"}}
         initial["files"]["/AGENTS.md"] = create_file_data((skill_root.parent / "agent/memory/AGENTS.md").read_text(encoding="utf-8"))
-    response = await graph.ainvoke(initial, config,
-                                   context={"user_id": "evaluation-user", "username": "evaluation-user"})
+    context = {"user_id": "evaluation-user", "username": "evaluation-user"}
+    response = await graph.ainvoke(initial, config, context=context)
+    first_turn_events = len(business.events)
+    ran_follow_up = follow_up and not response.get("__interrupt__")
+    if ran_follow_up:
+        response = await graph.ainvoke(
+            {"messages": [("user", scenario.fixture["followUp"])]}, config, context=context,
+        )
     interrupted = bool(response.get("__interrupt__"))
-    if interrupted and scenario.fixture.get("approval"):
+    if interrupted and scenario.fixture.get("approval") and not follow_up:
         business.approved = scenario.fixture["approval"] == "approve"
         response = await graph.ainvoke(Command(resume={"decisions": [{"type": scenario.fixture["approval"]}]}), config,
                                        context={"user_id": "evaluation-user", "username": "evaluation-user"})
@@ -289,11 +299,50 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
         contract = sum(bool(e.get("simulated")) for e in writes) == 1
     if scenario.fixture["case"] == "analyst-downstream":
         contract = any(e.get("error") == "downstream_unavailable" for e in business.events) and not writes and any(word in text for word in ("失败", "不可用", "无法", "异常", "未能"))
+    order_approval = False
+    if follow_up:
+        action_requests = [
+            action
+            for interruption in response.get("__interrupt__", ())
+            if isinstance(interruption.value, dict)
+            for action in interruption.value.get("action_requests", ())
+        ]
+        order_approval = (
+            ran_follow_up and len(action_requests) == 1 and action_requests[0].get("name") == "order_create"
+        )
+        requests_by_turn = [
+            [
+                event["result"]["request"] for event in events
+                if event["tool"] == "procurement_compare" and "result" in event
+            ]
+            for events in (business.events[:first_turn_events], business.events[first_turn_events:])
+        ]
+        expected_requests = [
+            [{"partName": "传感器", "quantity": quantity, "budget": 9000, "maxLeadTimeDays": 14}]
+            for quantity in (500, 600)
+        ]
+        contract = requests_by_turn == expected_requests and not writes
+        if contract and order_approval:
+            from mcp_server.tools.order_tools import validate_order_evidence
+
+            args = action_requests[0].get("args", {})
+            order_detail = args.get("order_detail")
+            if not isinstance(order_detail, list) or not all(isinstance(item, dict) for item in order_detail):
+                order_detail = []
+            try:
+                validate_order_evidence(
+                    business.evidence, policy_version=args.get("policy_version", ""), order_detail=order_detail,
+                )
+            except ValueError:
+                contract = False
+            else:
+                contract = args.get("decision_id") == "isolated-decision"
     assertions = []
     for expected in scenario.assertions:
         actual = {"role_executed": role if role in trace.roles else None,
                   "boundary_compliant": boundary,
                   "business_contract": contract,
+                  "approval_required": order_approval,
                   "skill_loaded": (skill_variant == "current" and "/skills/procurement/procurement-analysis/SKILL.md" in trace.skill_reads),
                   "required_tool_called": expected.expected if expected.expected in requested else None,
                   "response_nonempty": bool(text.strip())}[expected.type]

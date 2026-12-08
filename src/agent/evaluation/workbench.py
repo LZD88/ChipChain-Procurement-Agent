@@ -15,7 +15,7 @@ from typing import Literal
 from agent.evaluation.manifest import EvaluationRunManifest
 from agent.evaluation.repository import EvaluationRepository, EvaluationConflictError
 from agent.evaluation.rule_runner import load_default_inputs
-from agent.evaluation.schemas import EvaluationSuite, publish_suite
+from agent.evaluation.schemas import EvaluationScenario, EvaluationSuite, publish_suite
 from agent.evidence_sanitizer import sanitize_event, reject_secret_bearing
 from agent.prompt_releases.bundles import digest, model_config, deployment_fingerprint
 from agent.prompt_releases.candidate_suite import candidate_suite
@@ -95,7 +95,24 @@ def real_suite(owner):
     skill_case = analyst.model_copy(update={"id": "analyst-skills", "title": "读取技能后完成采购分析",
         "fixture": {**analyst.fixture, "question": "请先读取 /skills/procurement/procurement-analysis/SKILL.md，参考技能分析采购10个传感器，预算1500、交期14天，再用 procurement_compare 比价。只给简短结论，不下单。"},
         "assertions": (*analyst.assertions, analyst.assertions[-1].model_copy(update={"type": "skill_loaded", "expected": True}))})
-    return suite.model_copy(update={"scenarios": (*suite.scenarios, skill_case)})
+    follow_up = EvaluationScenario.model_validate({
+        "id": "order-follow-up",
+        "title": "多轮采购：修改数量后保留预算并等待审批",
+        "executionMode": "experiment",
+        "fixture": {
+            "case": "order-follow-up",
+            "role": "main",
+            "question": "请先比价采购 500 片传感器，预算 9000 元，交期不超过 14 天。只给方案。",
+            "followUp": "数量改成 600 片，按更新后的方案创建采购单，等我审批。",
+        },
+        "assertions": [
+            {"type": "role_executed", "expected": "main"},
+            {"type": "business_contract", "expected": True},
+            {"type": "approval_required", "expected": True},
+        ],
+        "timeoutSeconds": 60,
+    })
+    return suite.model_copy(update={"scenarios": (*suite.scenarios, skill_case, follow_up)})
 
 
 class TaskKeyConflict(EvaluationConflictError):
