@@ -38,9 +38,8 @@ class UserInfoInjectionMiddleware(AgentMiddleware):
             "问候、身份或姓名询问直接回答，无需读取或创建偏好文件、列出目录或调用业务工具。\n"
         )
         if self.include_preferences:
-            notice += (f"用户偏好文件路径: /memories/{user_id}/preferences.md\n"
-                       "已有偏好已由服务端记忆加载，直接复用；缺失时本轮使用默认值，不创建文件。"
-                       "只有明确查询/修改偏好时才读写自己的偏好文件。\n")
+            notice += ("已有偏好由服务端加载。偏好的专用工具是 get_user_preferences 和 set_user_preferences。"
+                       "偏好缺失时沿用默认值。用户明确查询或修改长期偏好时才使用专用工具。\n")
         base = request.system_message
         if base is None:
             system_message = SystemMessage(content=notice)

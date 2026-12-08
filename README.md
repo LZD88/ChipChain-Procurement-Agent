@@ -349,8 +349,7 @@ python -B scripts/init_mysql.py
 `session_display_messages`、`chat_threads` 中该会话的数据在同一个事务内删除。展示消息的整批
 替换也使用事务，插入失败会保留旧记录。应用表的时间使用 UTC。
 
-`/memories/` 用户偏好和 `/persisted-skills/` 仍由 `InMemoryStore` 提供，未包含在
-上述 MySQL 表之外，`/memories/` 用户偏好和 `/persisted-skills/` 仍由内存 Store 提供，进程重启会丢失这些内存数据。正常关闭应用仍会清理已加载的沙箱及绑定。
+长期用户偏好按账号存入 MySQL 的 `app_user_preferences`，服务重启后仍可读取。动态技能使用进程内 Store。正常关闭应用会清理已加载的沙箱及绑定。
 
 验证命令：
 

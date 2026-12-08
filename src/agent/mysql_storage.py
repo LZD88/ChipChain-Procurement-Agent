@@ -132,6 +132,11 @@ APPLICATION_DDL = {
         password_hash VARCHAR(255) NOT NULL,
         created_at DATETIME(6) NOT NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
+    "app_user_preferences": """CREATE TABLE IF NOT EXISTS app_user_preferences (
+        user_id VARCHAR(32) NOT NULL PRIMARY KEY,
+        preferences JSON NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES app_users(username) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "auth_sessions": """CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash CHAR(64) NOT NULL PRIMARY KEY,
         username VARCHAR(32) NOT NULL,

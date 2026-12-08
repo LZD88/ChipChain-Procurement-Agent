@@ -56,6 +56,7 @@ from agent.middleware_config import (
     create_order_middleware,
 )
 from agent.middlewares.context_injection import UserInfoInjectionMiddleware
+from agent.middlewares.preferences import UserPreferencesMiddleware
 from agent.middlewares.guardrail_response import GuardrailResponseMiddleware
 from agent.middlewares.sandbox_breaker import SandboxCircuitBreakerMiddleware
 from agent.middlewares.sandbox_health import SandboxHealthMiddleware
@@ -70,6 +71,7 @@ from agent.tools.assign_skill import create_assign_skill_tool
 from agent.tools.download_sandbox_file import create_download_tool
 from agent.tools.mcp_client import load_mcp_tools
 from agent.tools.web_search import web_search
+from agent.user_preferences import UserPreferencesRepository, create_preferences_tools
 from agent.tools.scoped_mcp import wrap_signed_mcp_tool
 from agent.backends.sandbox_sync import sync_lock, generation
 from agent.backends.sandbox_proxy import SandboxBackendProxy
@@ -165,21 +167,18 @@ async def create_main_agent(
     user_id = config["configurable"]["user_id"]
 
     # ---- Phase 1: CompositeBackend 实例 ----
-    # graph 按用户创建，记忆命名空间绑定该用户，子 Agent 共享同一后端。
+    # graph 按用户创建，子 Agent 共享沙箱后端。
     # default 仍持有 SandboxBackendProxy，沙箱热替换不丢引用。
     backend = CompositeBackend(
         default=sandbox_backend,
         routes={
-            "/memories/": StoreBackend(
-                store=STORE,
-                namespace=lambda _rt: (user_id,),
-            ),
             "/persisted-skills/": StoreBackend(
                 store=STORE,
                 namespace=lambda _rt: SKILLS_STORE_NAMESPACE,
             ),
         },
     )
+    preferences_tools = create_preferences_tools(UserPreferencesRepository(mysql_storage, user_id))
 
     agents_md_bytes = LOCAL_AGENTS_MD.read_text(encoding="utf-8").encode("utf-8")
     async with sync_lock(sandbox_backend):
@@ -232,6 +231,7 @@ async def create_main_agent(
         ToolErrorMiddleware(),
         # 3. 用户上下文注入
         UserInfoInjectionMiddleware(),
+        UserPreferencesMiddleware(mysql_storage),
         # 4. 技能同步（本地 → 沙箱）
         skills_sync,
         # 5. 持久化技能恢复（StoreBackend → 沙箱）
@@ -257,8 +257,8 @@ async def create_main_agent(
         model=MAIN_MODEL,
         system_prompt=prompt_snapshot.prompt("main") if prompt_snapshot else system_prompt,
         skills=["/skills/main/"],
-        memory=[AGENTS_MD_FILENAME, f"/memories/{user_id}/preferences.md"],
-        tools=[web_search, assign_skill, download_sandbox_file],
+        memory=[AGENTS_MD_FILENAME],
+        tools=[web_search, assign_skill, download_sandbox_file, *preferences_tools],
         subagents=role_definitions,
         middleware=main_middleware,
         backend=backend,

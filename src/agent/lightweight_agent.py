@@ -4,6 +4,7 @@ from langchain.agents import create_agent
 from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
 
 from agent.middlewares.context_injection import UserInfoInjectionMiddleware
+from agent.middlewares.preferences import UserPreferencesMiddleware
 from agent.middlewares.tool_error import ToolErrorMiddleware
 from agent.request_routing import READ_ONLY_TOOLS
 from agent.schema import ProcurementContext
@@ -21,18 +22,20 @@ LIGHTWEIGHT_PROMPT = """你是 ERP 采购智能助手，始终使用简体中文
 """
 
 
-def create_lightweight_agent(precomputed, *, checkpointer, model=None, prompt_snapshot=None):
+def create_lightweight_agent(precomputed, *, checkpointer, model=None, prompt_snapshot=None, preferences_storage=None):
     if model is None:
         from agent.config import MAIN_MODEL
         model = MAIN_MODEL
     tools = {tool.name: tool for tool in [*precomputed.analyst_mcp_tools, *precomputed.order_mcp_tools]
              if tool.name in READ_ONLY_TOOLS}
+    preference_middleware = [UserPreferencesMiddleware(preferences_storage)] if preferences_storage is not None else []
     return create_agent(
         model=model,
         system_prompt=prompt_snapshot.prompt("lightweight") if prompt_snapshot else LIGHTWEIGHT_PROMPT,
         tools=list(tools.values()),
         middleware=[
             ToolErrorMiddleware(), UserInfoInjectionMiddleware(include_preferences=False),
+            *preference_middleware,
             ModelCallLimitMiddleware(run_limit=6, exit_behavior="end"),
             ToolCallLimitMiddleware(run_limit=8, exit_behavior="end"),
         ],

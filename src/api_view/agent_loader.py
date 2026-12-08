@@ -154,8 +154,10 @@ class AgentLoader:
                 if time.monotonic() - touched > 1800:
                     self._lightweight_versions.pop(old_key, None)
             if key not in self._lightweight_versions:
-                graph = create_lightweight_agent(self._precomputed, checkpointer=mysql_storage.checkpointer,
-                                                 prompt_snapshot=prompt_snapshot)
+                graph = create_lightweight_agent(
+                    self._precomputed, checkpointer=mysql_storage.checkpointer,
+                    prompt_snapshot=prompt_snapshot, preferences_storage=mysql_storage,
+                )
                 if len(self._lightweight_versions) >= 8:
                     self._lightweight_versions.pop(next(iter(self._lightweight_versions)))
                 self._lightweight_versions[key] = (graph, time.monotonic())
@@ -165,6 +167,7 @@ class AgentLoader:
         if self._lightweight_graph is None:
             self._lightweight_graph = create_lightweight_agent(
                 self._precomputed, checkpointer=mysql_storage.checkpointer,
+                preferences_storage=mysql_storage,
             )
         return self._lightweight_graph
 

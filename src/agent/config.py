@@ -74,10 +74,9 @@ SCOPE_MAP = {
 }
 
 # ---------- 持久化存储 ----------
-# InMemoryStore: 开发阶段使用。生产环境替换为持久 Store。
+# 动态技能使用进程内 Store。用户偏好与会话检查点各自保存到 MySQL。
 STORE = InMemoryStore()
 
 # MySQL 会话持久化由 agent.mysql_storage 在异步启动阶段初始化。
-# /memories/ 和 /persisted-skills/ 仍使用上述 STORE，与会话 checkpoint 分开。
 
 

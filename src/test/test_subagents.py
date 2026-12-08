@@ -51,7 +51,12 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
             responses=[AIMessage(content="完成")],
             custom_get_token_ids=lambda text: list(range(len(text) // 4)),
         )
-        self.storage = SimpleNamespace(initialize=AsyncMock(), checkpointer=InMemorySaver())
+        cursor = AsyncMock()
+        cursor.fetchone.return_value = None
+        connection = AsyncMock()
+        connection.__aenter__.return_value = cursor
+        self.storage = SimpleNamespace(initialize=AsyncMock(), checkpointer=InMemorySaver(),
+                                       cursor=Mock(return_value=connection))
         directory = TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.patch("DOWNLOAD_DIR", Path(directory.name))
