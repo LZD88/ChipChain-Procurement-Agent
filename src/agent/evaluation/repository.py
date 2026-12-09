@@ -171,12 +171,24 @@ class EvaluationRepository:
 
     async def get_report(self, run_id: str):
         async with self.storage.cursor(transaction=True) as cur:
-            await cur.execute("SELECT * FROM evaluation_runs WHERE run_id=%s FOR SHARE", (run_id,))
+            await cur.execute("SELECT *,UTC_TIMESTAMP(6) AS report_at FROM evaluation_runs WHERE run_id=%s FOR SHARE", (run_id,))
             row = await cur.fetchone()
             if row is None:
                 return None
             run = {**row, "manifest": _decode(row["manifest_json"]), "result": _decode(row.get("result_json"))}
             generation = run["execution_generation"]
+            retry_at = run.get("retry_not_before")
+            previous_attempt = None
+            if generation:
+                await cur.execute(
+                    "SELECT metadata_json FROM evaluation_audit_events WHERE resource_type='EVALUATION_RUN' "
+                    "AND resource_id=%s AND action='EXECUTION_RECOVER' AND outcome='INCOMPLETE' "
+                    "ORDER BY created_at DESC,audit_id DESC LIMIT 1",
+                    (run_id,),
+                )
+                recovery = await cur.fetchone()
+                if recovery:
+                    previous_attempt = _decode(recovery["metadata_json"])
             await cur.execute(
                 "SELECT * FROM evaluation_cases WHERE run_id=%s AND execution_generation=%s "
                 "ORDER BY scenario_id,repetition",
@@ -189,6 +201,10 @@ class EvaluationRepository:
                 (run_id, generation),
             )
             assertion_rows = list(await cur.fetchall())
+        if retry_at is not None:
+            previous_attempt = previous_attempt or {"generation": generation, "leaseExpirations": generation}
+            previous_attempt.setdefault("completedSamples", len(case_rows))
+            case_rows, assertion_rows = [], []
         assertions: dict[tuple[str, int], list[dict]] = {}
         for row in assertion_rows:
             assertions.setdefault((row["scenario_id"], row["repetition"]), []).append({
@@ -230,6 +246,12 @@ class EvaluationRepository:
             "startedAt": run.get("started_at"),
             "finishedAt": run.get("finished_at"),
             "cancelRequestedAt": run.get("cancel_requested_at"),
+            **({"retryNotBefore": retry_at.replace(tzinfo=timezone.utc), "waitingRetry": retry_at > run["report_at"]}
+               if retry_at is not None and run["status"] == "QUEUED" else {}),
+            **({"previousAttempt": {
+                key: previous_attempt[key] for key in ("generation", "leaseExpirations", "completedSamples")
+                if key in previous_attempt
+            }} if previous_attempt else {}),
             "progress": {"completed": len(cases), "total": expected},
         }
 
@@ -391,6 +413,13 @@ class EvaluationRepository:
                     retry_at = now + timedelta(seconds=LEASE_RECOVERY_DELAYS_SECONDS[expirations - 1])
 
                 result = {"incomplete": True, "reason": reason, "leaseExpirations": expirations}
+                metadata = {**result, "generation": row["execution_generation"]}
+                if retry_at is not None:
+                    await cur.execute(
+                        "SELECT COUNT(*) AS total FROM evaluation_cases WHERE run_id=%s AND execution_generation=%s",
+                        (row["run_id"], row["execution_generation"]),
+                    )
+                    metadata["completedSamples"] = (await cur.fetchone())["total"]
                 await cur.execute(
                     "UPDATE evaluation_runs SET status=%s,finished_at=%s,retry_not_before=%s,"
                     "lease_owner=NULL,lease_expires_at=NULL,result_json=%s WHERE run_id=%s",
@@ -401,7 +430,7 @@ class EvaluationRepository:
                     "SELECT requested_by,'EXECUTION_RECOVER','EVALUATION_RUN',run_id,%s,%s,%s "
                     "FROM evaluation_runs WHERE run_id=%s",
                     ("INCOMPLETE" if retry_at is not None else status,
-                     _json({**result, "generation": row["execution_generation"]}), now, row["run_id"]),
+                     _json(metadata), now, row["run_id"]),
                 )
             return [row["run_id"] for row in rows]
 

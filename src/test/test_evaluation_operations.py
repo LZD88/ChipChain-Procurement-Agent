@@ -2,11 +2,57 @@ import asyncio
 import json
 from datetime import datetime, timedelta, timezone
 import pytest
+from prometheus_client import REGISTRY
 from test_prompt_repository_mysql import prompt_db
 from agent.evaluation.operations import WorkerHeartbeat, queue_status
 from agent.evaluation.workbench import Workbench, TaskRequest, ExperimentRequest, Variant, TaskKeyConflict
 from agent.evaluation.repository import EvaluationRepository
 from agent.prompt_releases.service import PromptReleaseService
+from api_view.queue_metrics import QueueMetrics
+
+
+@pytest.mark.asyncio
+async def test_retry_wait_does_not_age_the_ready_queue_or_mix_sample_progress(prompt_db):
+    workbench = Workbench(prompt_db)
+    await workbench.prompts.initialize("alice")
+    task = await workbench.create_task(
+        TaskRequest(suiteId="default-procurement", executionMode="rule-contract"), "alice", idempotency_key="retry-progress",
+    )
+    repository = workbench.repository
+    run_id = task["runId"]
+    assert await repository.claim_next_run(worker_id="first-attempt") == run_id
+    await repository.persist_execution(run_id, "first-attempt", case={"scenarioId": "analyst-compare", "status": "PASSED"})
+    async with prompt_db.cursor() as cur:
+        await cur.execute("""
+            UPDATE evaluation_runs
+            SET created_at=UTC_TIMESTAMP(6)-INTERVAL 1 HOUR, lease_expires_at=UTC_TIMESTAMP(6)-INTERVAL 1 SECOND
+            WHERE run_id=%s
+            """, (run_id,))
+    assert await repository.recover_expired_leases() == [run_id]
+
+    waiting = (await queue_status(prompt_db))["modes"]["rule-contract"]
+    assert waiting["waitingRetry"] == 1 and waiting["queued"] == 0
+    await QueueMetrics(prompt_db).sample()
+    assert REGISTRY.get_sample_value("agent_evaluation_queue_oldest_seconds") == 0
+    report = await repository.get_report(run_id)
+    assert report["waitingRetry"] and report["retryNotBefore"].utcoffset() == timedelta(0)
+    assert report["progress"]["completed"] == 0 and report["cases"] == []
+    assert report["previousAttempt"] == {"generation": 1, "completedSamples": 1, "leaseExpirations": 1}
+
+    async with prompt_db.cursor() as cur:
+        await cur.execute("UPDATE evaluation_runs SET retry_not_before=UTC_TIMESTAMP(6)-INTERVAL 10 SECOND WHERE run_id=%s",
+                          (run_id,))
+    ready = (await queue_status(prompt_db))["modes"]["rule-contract"]
+    assert ready["waitingRetry"] == 0 and ready["queued"] == 1
+    assert 10 <= ready["oldestWaitingSeconds"] < 60
+    assert (await repository.get_report(run_id))["waitingRetry"] is False
+    assert await repository.claim_next_run(worker_id="second-attempt") == run_id
+    assert (await repository.get_report(run_id))["progress"]["completed"] == 0
+    await repository.persist_execution(run_id, "second-attempt", case={"scenarioId": "analyst-compare", "status": "FAILED"})
+    restarted = await repository.get_report(run_id)
+    assert restarted["progress"]["completed"] == 1
+    assert restarted["cases"][0]["status"] == "FAILED"
+    assert restarted["previousAttempt"] == report["previousAttempt"]
 
 @pytest.mark.asyncio
 async def test_idle_busy_stale_restart_and_live_pulse(prompt_db):
