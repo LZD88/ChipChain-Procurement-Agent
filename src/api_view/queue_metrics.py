@@ -4,7 +4,7 @@ from prometheus_client import Gauge
 from agent.evaluation.operations import queue_status
 
 WORKERS=Gauge('agent_evaluation_workers_online','Workers with a fresh persisted heartbeat')
-OLDEST=Gauge('agent_evaluation_queue_oldest_seconds','Age of oldest queued run in seconds')
+OLDEST=Gauge('agent_evaluation_queue_oldest_seconds','Time since the oldest ready run became eligible, in seconds')
 AVAILABLE=Gauge('agent_evaluation_queue_metrics_available','Whether the last queue read succeeded')
 
 

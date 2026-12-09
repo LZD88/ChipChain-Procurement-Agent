@@ -54,8 +54,19 @@ async def queue_status(storage):
     async with storage.cursor() as cur:
         await cur.execute("SELECT instance_id,modes_json,current_run_id,heartbeat_at,TIMESTAMPDIFF(SECOND,heartbeat_at,UTC_TIMESTAMP(6)) AS ageSeconds FROM evaluation_workers ORDER BY heartbeat_at DESC LIMIT 100")
         workers = list(await cur.fetchall())
-        await cur.execute("SELECT execution_mode,status,COUNT(*) AS n,MAX(TIMESTAMPDIFF(SECOND,created_at,UTC_TIMESTAMP(6))) AS oldestSeconds FROM evaluation_runs WHERE status IN ('QUEUED','RUNNING') GROUP BY execution_mode,status")
-        counts = list(await cur.fetchall())
+        await cur.execute("""
+            SELECT execution_mode,
+                   SUM(status='QUEUED' AND (retry_not_before IS NULL OR retry_not_before<=UTC_TIMESTAMP(6))) AS queued,
+                   SUM(status='QUEUED' AND COALESCE(retry_not_before>UTC_TIMESTAMP(6),FALSE)) AS waitingRetry,
+                   SUM(status='RUNNING') AS running,
+                   MAX(CASE WHEN status='QUEUED' AND (retry_not_before IS NULL OR retry_not_before<=UTC_TIMESTAMP(6))
+                       THEN TIMESTAMPDIFF(SECOND, COALESCE(retry_not_before,created_at),UTC_TIMESTAMP(6))
+                       ELSE 0 END) AS oldestSeconds
+            FROM evaluation_runs
+            WHERE status='RUNNING' OR (status='QUEUED' AND cancel_requested_at IS NULL)
+            GROUP BY execution_mode
+            """)
+        counts = {row["execution_mode"]: row for row in await cur.fetchall()}
         await cur.execute("SELECT UTC_TIMESTAMP(6) AS generatedAt")
         generated = (await cur.fetchone())["generatedAt"]
     for worker in workers:
@@ -64,8 +75,8 @@ async def queue_status(storage):
         worker["online"] = 0 <= worker["ageSeconds"] <= 45
     modes = {}
     for mode in MODES:
-        waiting = next((r for r in counts if r["execution_mode"]==mode and r["status"]=="QUEUED"),{})
-        modes[mode] = {"queued":waiting.get("n",0),"oldestWaitingSeconds":waiting.get("oldestSeconds",0),
-            "running":sum(r["n"] for r in counts if r["execution_mode"]==mode and r["status"]=="RUNNING"),
+        state = counts.get(mode, {})
+        modes[mode] = {"queued":int(state.get("queued",0)), "waitingRetry":int(state.get("waitingRetry",0)),
+            "oldestWaitingSeconds":max(0,state.get("oldestSeconds",0)), "running":int(state.get("running",0)),
             "availableWorkers":sum(w["online"] and mode in w["modes"] for w in workers)}
     return {"workers":workers,"modes":modes,"generatedAt":generated,"staleAfterSeconds":45}
