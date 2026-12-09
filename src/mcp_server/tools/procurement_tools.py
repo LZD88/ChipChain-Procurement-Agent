@@ -10,7 +10,6 @@ from __future__ import annotations
 import hashlib
 import json
 
-import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -19,6 +18,7 @@ from fastmcp import Context, FastMCP
 from agent.policies.procurement import (
     POLICY_VERSION,
     SCORE_WEIGHTS,
+    ProcurementSource,
     compare_candidates,
     parse_decimal,
 )
@@ -90,15 +90,29 @@ def build_durable_evidence(
     return evidence, returned
 
 
-async def _api_data(http_client, path: str, *, params: dict | None = None) -> Any:
-    response = await http_client.get(path, params=params)
+class QuoteCandidateLimitError(ValueError):
+    pass
+
+
+async def _load_quote_candidates(http_client, part_name: str) -> ProcurementSource:
+    response = await http_client.get("/procurement/quote-candidates", params={"name": part_name})
+    if response.status_code == 409:
+        try:
+            conflict = response.json().get("data")
+        except (ValueError, AttributeError):
+            conflict = None
+        if isinstance(conflict, dict) and conflict.get("reason") == "TOO_MANY_CANDIDATES":
+            raise QuoteCandidateLimitError("候选物料过多，请使用更精确的型号或料号。")
     response.raise_for_status()
     payload = response.json()
     if payload.get("code") != 200:
         raise RuntimeError(
             f"ERP API 失败: code={payload.get('code')}, message={payload.get('message')}"
         )
-    return payload.get("data")
+    data = payload["data"]
+    return ProcurementSource(
+        parts=data["parts"], suppliers=data["suppliers"], inventories=data["inventories"],
+    )
 
 
 def register_procurement_tools(mcp: FastMCP) -> None:
@@ -124,43 +138,15 @@ def register_procurement_tools(mcp: FastMCP) -> None:
                 audience="procurement_compare",
                 replay_guard=lifespan.get("invocation_replay_guard"),
             )
-            http_client = lifespan.get("http_client")
-            parts = await _api_data(
-                http_client,
-                "/parts/search",
-                params={"name": part_name.strip()},
-            ) or []
-            inventory_page = await _api_data(
-                http_client,
-                "/inventory/page",
-                params={"current": 1, "size": 1000},
-            ) or {}
-            inventories = {
-                item.get("partId"): item
-                for item in inventory_page.get("records", [])
-                if isinstance(item.get("partId"), int)
-            }
-            supplier_ids = sorted({
-                part.get("supplierId")
-                for part in parts
-                if isinstance(part.get("supplierId"), int)
-            })
-            suppliers = {}
-            for supplier_id in supplier_ids:
-                suppliers[supplier_id] = await _api_data(
-                    http_client,
-                    f"/suppliers/get/{supplier_id}",
-                ) or {}
+            candidates = await _load_quote_candidates(lifespan["http_client"], part_name.strip())
+            source = candidates.model_dump()
             result = compare_candidates(
                 part_name=part_name,
                 quantity=quantity,
                 budget=parse_decimal(budget),
                 max_lead_time_days=max_lead_time_days,
-                parts=parts,
-                suppliers=suppliers,
-                inventories=inventories,
+                **source,
             )
-            source = {"parts": parts, "suppliers": suppliers, "inventories": inventories}
             evidence, returned = build_durable_evidence(
                 identity=identity,
                 request=result["request"],
@@ -170,6 +156,13 @@ def register_procurement_tools(mcp: FastMCP) -> None:
             repository = DecisionRepository(lifespan.get("decision_storage"))
             await repository.insert(evidence)
             return returned
+        except QuoteCandidateLimitError as exc:
+            return {
+                "error": str(exc),
+                "errorCode": "TOO_MANY_CANDIDATES",
+                "policyVersion": POLICY_VERSION,
+                "recommendedPartId": None,
+            }
         except Exception as exc:
             return {
                 "error": str(exc),
