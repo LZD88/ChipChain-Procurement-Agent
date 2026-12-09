@@ -3,11 +3,13 @@ import json
 from datetime import datetime,timezone
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from agent.diagnostics import FIRST_ANSWER_TARGETS
 from agent.mysql_storage import mysql_storage
 from api_view.auth import require_user
 
 router = APIRouter(prefix="/diagnostics")
 FIRST_ANSWER = "CAST(JSON_UNQUOTE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) AS DOUBLE)"
+FIRST_ANSWER_NUMBER = "JSON_TYPE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) IN ('INTEGER','DOUBLE','DECIMAL')"
 
 
 @router.get("/requests")
@@ -21,6 +23,7 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
                    min_duration: float | None = Query(None,ge=0,le=86400),tool_error:bool=False,
                    completed_only: bool = False, min_duration_exclusive: bool = False,
                    completion_window: bool = False,
+                   first_answer_missed: bool = False,
                    sort: str = Query('recent',pattern='^(recent|slowest|first_answer)$'),
                    page: int = Query(1,ge=1,le=10000), size: int = Query(20,ge=1,le=100)):
     response.headers["Cache-Control"] = "no-store"
@@ -42,8 +45,14 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
             value=time_value.astimezone(timezone.utc).replace(tzinfo=None) if time_value.tzinfo else time_value
             conditions.append('created_at'+operator+'%s');parameters.append(value)
     if outcome:conditions.append('outcome=%s');parameters.append(outcome)
-    if completed_only:
+    if completed_only or first_answer_missed:
         conditions.append("outcome IN ('success','failure')")
+    if first_answer_missed:
+        target = FIRST_ANSWER_TARGETS.get(route)
+        if target is None:
+            raise HTTPException(422, "请选择设有首答目标的处理路径")
+        conditions.append(f"CASE WHEN {FIRST_ANSWER_NUMBER} THEN {FIRST_ANSWER}>%s ELSE TRUE END")
+        parameters.append(target)
     if request_id:
         try:UUID(request_id)
         except ValueError:raise HTTPException(422,'查询编号无效') from None
@@ -52,7 +61,7 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
         conditions.append('duration_seconds>%s' if min_duration_exclusive else 'duration_seconds>=%s')
         parameters.append(min_duration)
     if sort == 'first_answer':
-        conditions.append("JSON_TYPE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) IN ('INTEGER','DOUBLE','DECIMAL')")
+        conditions.append(FIRST_ANSWER_NUMBER)
     if tool_error:conditions.append("COALESCE(JSON_EXTRACT(summary_json,'$.toolErrors'),0)>0")
     if model:
         conditions.append("JSON_CONTAINS(JSON_EXTRACT(summary_json,'$.usage.byModel[*].model'),%s)");parameters.append(json.dumps(model))
@@ -61,7 +70,7 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
     async with mysql_storage.cursor() as cur:
         await cur.execute("SELECT COUNT(*) AS n FROM agent_request_diagnostics"+where,tuple(parameters))
         total = (await cur.fetchone())["n"]
-        first_answer = f"CASE WHEN JSON_TYPE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) IN ('INTEGER','DOUBLE','DECIMAL') THEN {FIRST_ANSWER} END"
+        first_answer = f"CASE WHEN {FIRST_ANSWER_NUMBER} THEN {FIRST_ANSWER} END"
         await cur.execute(
             "SELECT request_id AS requestId,thread_id AS threadId,route,outcome,duration_seconds AS durationSeconds,"
             f"created_at AS createdAt,{first_answer} AS firstAnswerSeconds FROM agent_request_diagnostics"
@@ -70,7 +79,7 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
         )
         rows = list(await cur.fetchall())
     return {"items":rows,"total":total,"page":page,"size":size,"retentionDays":7,
-            "windowMinutes":minutes,"completionWindow":completion_window}
+            "windowMinutes":minutes,"completionWindow":completion_window,"firstAnswerMissed":first_answer_missed}
 
 @router.get("/requests/{request_id}")
 async def detail(request_id: str, response: Response, actor: str = Depends(require_user)):

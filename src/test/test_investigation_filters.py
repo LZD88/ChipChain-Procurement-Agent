@@ -64,4 +64,7 @@ async def test_alert_window_and_first_answer_sort_preserve_population(prompt_db,
         first = await client.get(url, params={**query, "sort": "first_answer"})
         assert [item["requestId"] for item in first.json()["items"]] == [ids[2], ids[1]]
         assert first.json()["items"][0]["firstAnswerSeconds"] == 4
+        missed = await client.get(url, params={**query, "first_answer_missed": "true"})
+        assert missed.json()["firstAnswerMissed"] is True
+        assert [item["requestId"] for item in missed.json()["items"]] == [ids[3]]
         assert (await client.get(url, params={**query, "all_users": "true"})).status_code == 403

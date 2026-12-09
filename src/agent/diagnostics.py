@@ -17,6 +17,14 @@ CURRENT_DIAGNOSTIC = ContextVar("request_diagnostic", default=None)
 BUCKETS = (.01,.05,.1,.25,.5,1,2,5,10,20,30,60,120,300,600)
 APPLICATION_DURATION = Histogram("agent_application_duration_v2_seconds", "Authenticated application duration including guards", ("route","status"), buckets=BUCKETS)
 ANSWER_DURATION = Histogram("agent_answer_first_v2_seconds", "First user-visible main answer", ("route",), buckets=BUCKETS)
+FIRST_ANSWER_TARGETS = {"standard_quote": 5, "lightweight": 10}
+FIRST_ANSWER_TARGET = Counter(
+    "agent_first_answer_target_total", "Completed requests by whether the first answer met its target",
+    ("route", "result"),
+)
+for route in FIRST_ANSWER_TARGETS:
+    for result in ("met", "missed"):
+        FIRST_ANSWER_TARGET.labels(route, result)
 FIRST_EVENT = Histogram("agent_first_event_v2_seconds", "First body event including progress", ("route",), buckets=BUCKETS)
 MODEL_TOKENS = Counter("agent_model_tokens_v2_total", "Known invocation tokens including prechecks", ("model","direction"))
 MODEL_CALLS = Counter("agent_model_calls_v2_total", "Accounting coverage", ("model","coverage"))
@@ -120,6 +128,10 @@ class RequestDiagnostic(BaseCallbackHandler):
         APPLICATION_DURATION.labels(route,status).observe(duration)
         if self.first_event is not None: FIRST_EVENT.labels(route).observe(self.first_event)
         if self.first_answer is not None: ANSWER_DURATION.labels(route).observe(self.first_answer)
+        target = FIRST_ANSWER_TARGETS.get(route)
+        if target is not None and status in {"success", "failure"}:
+            met = self.first_answer is not None and self.first_answer <= target
+            FIRST_ANSWER_TARGET.labels(route, "met" if met else "missed").inc()
         usage = self.usage.result()
         for group in usage["byModel"]:
             # Runtime models are a finite server-owned set; unknown provider names collapse.

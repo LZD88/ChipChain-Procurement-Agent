@@ -6,7 +6,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Depends
 from fastapi.responses import StreamingResponse
-from agent.diagnostics import RequestDiagnostic, DiagnosticStore, CURRENT_DIAGNOSTIC
+from agent.diagnostics import RequestDiagnostic, DiagnosticStore, CURRENT_DIAGNOSTIC, FIRST_ANSWER_TARGET
 from agent.prompt_releases.usage import CURRENT_USAGE
 from api_view.request_diagnostics import RequestDiagnosticsMiddleware
 from api_view.auth import require_user
@@ -21,6 +21,39 @@ def test_intervals_are_not_added_and_finalize_once():
     assert result["durationSeconds"]==8 and result["firstAnswerSeconds"]==6
     assert result["stages"]==[{"stage":"input_check","start":2,"end":5,"parent":None}]
     assert result["overlappingStages"] and d.finish() is None
+
+
+def test_first_answer_target_counts_timeouts_but_excludes_cancelled_requests():
+    def counts():
+        return {
+            (sample.labels["route"], sample.labels["result"]): sample.value
+            for family in FIRST_ANSWER_TARGET.collect() for sample in family.samples
+            if sample.name.endswith("_total")
+        }
+
+    def finish(route, outcome, delay):
+        elapsed = 0
+        diagnostic = RequestDiagnostic(clock=lambda: elapsed)
+        diagnostic.route, diagnostic.outcome = route, outcome
+        if delay is not None:
+            elapsed = delay
+            diagnostic.answer()
+        elapsed = 30
+        diagnostic.finish()
+        assert diagnostic.finish() is None
+
+    before = counts()
+    for _ in range(20):
+        finish("standard_quote", "success", 5)
+        finish("lightweight", "success", 10)
+    for _ in range(10):
+        finish("standard_quote", "failure", None)
+    finish("standard_quote", "cancelled", None)
+    after = counts()
+    assert {labels: after[labels] - before[labels] for labels in before} == {
+        ("standard_quote", "met"): 20, ("standard_quote", "missed"): 10,
+        ("lightweight", "met"): 20, ("lightweight", "missed"): 0,
+    }
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route",["direct","lightweight","sandbox","resume"])
