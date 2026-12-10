@@ -1,6 +1,6 @@
 # 四仓 Release 联调复现
 
-`release-commits.json` 固定本次联调的四个 GitHub 提交。采购助手的基准是 `v0.2.0` 对应的源码，ERP、观测中心、后端实验室均按完整 SHA 检出。清单使用本地目录名 `ChipSupply-Teaching-Platform` 与旧验收脚本兼容，对应的 GitHub 仓库是 `ChipSupply-Procurement-Platform`。联调工具与记录可以随下一版 Release 发布。每次发版准备应使用计划发布的源码组合重跑，再附上本次生成的证据。
+`release-commits.json` 固定本次联调的四个 GitHub 提交。采购助手的发布版本是 `v0.3.0`，清单固定本次发布前的主干提交，ERP、观测中心、后端实验室均按完整 SHA 检出。清单使用本地目录名 `ChipSupply-Teaching-Platform` 与旧验收脚本兼容，对应的 GitHub 仓库是 `ChipSupply-Procurement-Platform`。联调工具与记录随本次 Release 发布。每次发版准备应使用计划发布的源码组合重跑，再附上本次生成的证据。
 
 ## 环境
 
@@ -8,7 +8,7 @@
 
 | 变量 | 值 |
 | --- | --- |
-| `MYSQL_HOST` | 隔离 MySQL 的地址 |
+| `MYSQL_HOST` | 本机隔离 MySQL 的回环地址，使用 `127.0.0.1` |
 | `MYSQL_PORT` | 端口，默认 3306 |
 | `MYSQL_USER`、`MYSQL_PASSWORD` | 临时测试账号和密码 |
 | `MYSQL_CONNECT_TIMEOUT` | 可选，默认 5 秒 |
@@ -36,7 +36,7 @@ python scripts/reproduce_release.py `
 
 归档时将清单和 `release-verification.json` 随对应 GitHub Release 附上。此次联调使用脚本模型和合成数据，涵盖本地服务与评测队列。真实模型效果、线上告警流量、全量回归和 OpenSandbox VM 属于对应的独立验收。
 
-## 2026-12-04 验收
+## 2026-12-10 验收
 
 从 GitHub 逐一检出 [四个固定提交](release-commits.json)，使用新建的 Python 环境和 MySQL 8.0.46 测试实例。ERP 由 Maven 3.9.11 和 Java 21.0.13 重新构建。Python 为 3.12.14，Node.js 为 24.22.1，Promtool 为 2.55.1。
 
@@ -44,7 +44,7 @@ python scripts/reproduce_release.py `
 | --- | --- |
 | ERP 构建和采购联调 | Jar 构建成功。比价、人工审批、入库和对账用例通过 |
 | 评测 Worker | 3 项通过，覆盖评测执行、失租次数上限和进程恢复 |
-| 观测中心 | 7 项 Node 用例、9 项 Python 用例和 Promtool 规则验证通过 |
-| 后端实验室 | 19 项离线文件契约用例通过 |
+| 观测中心 | 7 项 Node 用例、9 项告警采样、1 项工作台代理和 Promtool 规则验证通过 |
+| 后端实验室 | 22 项离线文件契约用例通过 |
 
 退出后确认测试库已清理。完整结果见 [四仓验收记录](release-verification.json)。
