@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from xml.etree import ElementTree
 
 
@@ -30,6 +31,18 @@ def run(command, cwd: Path, *, env=None, capture=False, timeout=180):
     )
     return result.stdout.strip() if capture else None
 
+
+def fetch_commit(git: str, path: Path, sha: str, env: dict, *, attempts: int = 3) -> None:
+    for attempt in range(1, attempts + 1):
+        try:
+            run([git, "fetch", "--quiet", "--depth=1", "--no-tags", "origin", sha],
+                path, env=env, timeout=600)
+            return
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            if attempt == attempts:
+                raise
+            print(f"[checkout] fetch transient failure; retry {attempt}/{attempts - 1}", flush=True)
+            time.sleep(attempt * 2)
 
 def load_lock() -> dict:
     lock = json.loads(LOCK_FILE.read_text(encoding="utf-8"))
@@ -153,7 +166,7 @@ def reproduce(args):
             print(f"[checkout] {folder} {repository['sha']}", flush=True)
             run([git, "init", "--quiet", folder], workspace, env=git_env)
             run([git, "remote", "add", "origin", repository["url"]], path, env=git_env)
-            run([git, "fetch", "--quiet", "--depth=1", "--no-tags", "origin", repository["sha"]], path, env=git_env, timeout=600)
+            fetch_commit(git, path, repository["sha"], git_env)
             run([git, "checkout", "--quiet", "--detach", "FETCH_HEAD"], path, env=git_env)
             head = run([git, "rev-parse", "HEAD"], path, env=git_env, capture=True)
             dirty = run([git, "status", "--porcelain"], path, env=git_env, capture=True)
@@ -193,7 +206,7 @@ def reproduce(args):
         lab_env = {**other_env, "PYTHONPATH": os.pathsep.join((".", "tests"))}
         check("backend-file-contracts", lambda: run(
             [lab_python, "-m", "unittest", "test_backend_contract", "test_file_responses", "test_vm_check"],
-            workspace / LAB, env=lab_env))
+            workspace / LAB, env=lab_env, timeout=600))
     except (OSError, ValueError, subprocess.SubprocessError, ElementTree.ParseError, KeyboardInterrupt) as error:
         evidence["status"] = "failed"
         failure = {"stage": stage, "reason": type(error).__name__}
