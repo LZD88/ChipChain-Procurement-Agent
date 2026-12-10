@@ -42,7 +42,9 @@ async def test_question_approval_real_erp_storage_reconciliation_and_diagnostic(
         '{"fixture-model":{"inputPerMillion":1,"outputPerMillion":2,"currency":"USD"}}',
     )
     erp=Path(__file__).resolve().parents[3]/'ChipSupply-Teaching-Platform'
-    jar=erp/'target/ChipSupplyProcurementPlatform-1.0.0.jar';assert jar.is_file()
+    jars=sorted((erp/'target').glob('ChipSupplyProcurementPlatform-*.jar'),key=lambda item:item.stat().st_mtime_ns)
+    assert jars,'Build the ERP jar before running the cross-repository acceptance test'
+    jar=jars[-1]
     settings = prompt_db.settings
     assert settings.host == "127.0.0.1", "ERP acceptance uses a temporary loopback MySQL instance"
     async with prompt_db.cursor() as cur:
