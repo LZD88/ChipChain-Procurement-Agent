@@ -1,6 +1,6 @@
 [project]
 name = "agent"
-version = "0.0.1"
+version = "0.3.0"
 description = "DeepAgents enterprise procurement assistant with a Vue/FastAPI web UI."
 readme = "README.md"
 requires-python = ">=3.11,<3.14"
