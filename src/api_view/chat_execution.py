@@ -13,6 +13,16 @@ from fastapi import FastAPI
 
 logger = logging.getLogger(__name__)
 MAX_BUFFERED_EVENTS = 256
+RECOVERY_STOP_TIMEOUT_SECONDS = 5.0
+
+
+def _consume_task_result(task: asyncio.Task) -> None:
+    try:
+        task.result()
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("Chat recovery task failed during shutdown")
 
 
 class ChatEvents:
@@ -205,5 +215,16 @@ async def chat_execution_lifespan(app: FastAPI, recover=None):
     finally:
         if recovery:
             recovery.cancel()
-            await asyncio.gather(recovery, return_exceptions=True)
+            done, pending = await asyncio.wait(
+                {recovery}, timeout=RECOVERY_STOP_TIMEOUT_SECONDS,
+            )
+            if pending:
+                logger.warning(
+                    "Chat recovery task did not stop within %.1f seconds",
+                    RECOVERY_STOP_TIMEOUT_SECONDS,
+                )
+            for task in done:
+                _consume_task_result(task)
+            for task in pending:
+                task.add_done_callback(_consume_task_result)
         await execution.close()
