@@ -64,7 +64,7 @@ services:
       retries: 18
       start_period: 45s
   langfuse-web:
-    image: ghcr.io/langfuse/langfuse:3.148.0
+    image: ghcr.io/langfuse/langfuse:4.97.0
     restart: unless-stopped
     mem_limit: 1200m
     logging: *logging
