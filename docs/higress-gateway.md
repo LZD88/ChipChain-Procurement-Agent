@@ -36,7 +36,7 @@ Higress 部署在现有 `opensandbox-vm` 的 Linux Docker Engine 中。Windows �
 
 部署目录为 VM 的 `/home/osb/chipchain-higress`，持久配置在 `data/`，代理日志在 `logs/`。备份整个私有部署目录并保护访问权限。宿主端口转发仅监听 127.0.0.1。
 
-`ops/higress/compose.yml` 固定镜像摘要；`ops/higress/render_config.py` 从私有部署环境生成资源，输出含密钥，不能提交 Git。当前配置以该脚本为准，控制台用于查看；直接修改控制台配置后再次部署会被覆盖。ai-statistics 不采集默认问答属性；插件日志使用 error 级别，避免其故障 warning 输出原始上游令牌。
+`ops/higress/compose.vm.yml` 固定镜像摘要；`ops/higress/render_config.py` 从私有部署环境生成资源，输出含密钥，不能提交 Git。当前配置以该脚本为准，控制台用于查看；直接修改控制台配置后再次部署会被覆盖。ai-statistics 不采集默认问答属性；插件日志使用 error 级别，避免其故障 warning 输出原始上游令牌。
 
 更改传输方式会改变提示词评测的模型配置指纹，需要重新评测后才能进行后续发布。已保存的提示词、发布状态、预算和门禁不会因此放宽。
 
