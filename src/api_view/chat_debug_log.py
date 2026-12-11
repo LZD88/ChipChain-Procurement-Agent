@@ -26,6 +26,7 @@ _CONTENT_KEY_PARTS = (
     "preview", "secret", "token", "password",
 )
 
+logger = logging.getLogger(__name__)
 _active_writer: "_AsyncDebugWriter | None" = None
 _active_lock = threading.Lock()
 
@@ -33,13 +34,23 @@ _active_lock = threading.Lock()
 class _DroppingQueueHandler(QueueHandler):
     def __init__(self, target: queue.Queue):
         super().__init__(target)
-        self.dropped = 0
+        self._dropped = 0
+        self._dropped_lock = threading.Lock()
 
     def enqueue(self, record: logging.LogRecord) -> None:
         try:
             self.queue.put_nowait(record)
         except queue.Full:
-            self.dropped += 1
+            self.note_dropped()
+
+    def note_dropped(self) -> None:
+        with self._dropped_lock:
+            self._dropped += 1
+
+    def take_dropped(self) -> int:
+        with self._dropped_lock:
+            dropped, self._dropped = self._dropped, 0
+        return dropped
 
 
 class _AsyncDebugWriter:
@@ -74,7 +85,17 @@ class _AsyncDebugWriter:
         if self.listener is not None:
             self.listener.stop()
             self.listener = None
+        dropped = self.queue_handler.take_dropped()
+        if dropped:
+            marker = logging.LogRecord(
+                self.logger.name, logging.WARNING, __file__, 0,
+                '{"event":"DEBUG_LOG_DROPPED","dropped":%d}', (dropped,), None,
+            )
+            self.file_handler.handle(marker)
         self.file_handler.close()
+
+    def note_dropped(self) -> None:
+        self.queue_handler.note_dropped()
 
     def write(self, thread_id: str, event_type: str, data: Any, raw_token: Any = None) -> None:
         record = {
@@ -84,7 +105,13 @@ class _AsyncDebugWriter:
         }
         if raw_token is not None:
             record["token"] = _summarize_token(raw_token)
-        self.logger.info("%s", json.dumps(record, ensure_ascii=False, separators=(",", ":")))
+        self.logger.info("%s", json.dumps(
+            record, ensure_ascii=False, separators=(",", ":"), default=_json_default,
+        ))
+
+
+def _json_default(value: Any) -> dict[str, str]:
+    return {"type": type(value).__name__}
 
 
 def _enabled() -> bool:
@@ -98,14 +125,16 @@ def _bounded_text(value: Any, maximum: int = _MAX_STRING) -> str:
     return text if len(text) <= maximum else text[:maximum] + "…"
 
 
-def _content_summary(value: Any) -> dict[str, int] | int | str:
+def _content_summary(value: Any) -> dict[str, Any] | int | str:
     if isinstance(value, (str, bytes, bytearray)):
         return {"chars": len(value)}
     if isinstance(value, Mapping):
         return {"fields": len(value)}
     if isinstance(value, (list, tuple, set)):
         return {"items": len(value)}
-    return value
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    return {"type": type(value).__name__}
 
 
 def _summarize_event_data(value: Any, *, depth: int = 0) -> Any:
@@ -143,14 +172,14 @@ def _field(item, key, default=None):
 
 def _summarize_token(token: Any) -> dict[str, Any]:
     result: dict[str, Any] = {
-        "type": _bounded_text(getattr(token, "type", "")),
-        "name": _bounded_text(getattr(token, "name", "")),
-        "id": _bounded_text(getattr(token, "id", "")),
+        "type": _bounded_text(_field(token, "type") or ""),
+        "name": _bounded_text(_field(token, "name") or ""),
+        "id": _bounded_text(_field(token, "id") or ""),
     }
-    content = getattr(token, "content", None)
+    content = _field(token, "content")
     if content is not None:
         result["content"] = _content_summary(content)
-    chunks = getattr(token, "tool_call_chunks", None) or []
+    chunks = _field(token, "tool_call_chunks") or []
     if chunks:
         tools = []
         for chunk in chunks[:_MAX_ITEMS]:
@@ -174,22 +203,40 @@ async def chat_debug_logging(
         yield
         return
     configured = path or os.getenv("AGENT_DEBUG_LOG_PATH", "").strip() or _DEFAULT_PATH
+    active = False
+    writer = None
     with _active_lock:
         if _active_writer is not None:
-            raise RuntimeError("Chat debug logging is already active")
-        writer = _AsyncDebugWriter(
-            Path(configured), max_bytes=max_bytes, backup_count=backup_count,
-        )
-        _active_writer = writer
+            active = True
+        else:
+            try:
+                writer = _AsyncDebugWriter(
+                    Path(configured), max_bytes=max_bytes, backup_count=backup_count,
+                )
+                writer.start()
+            except Exception:
+                logger.exception("Chat debug logging is unavailable; continuing without it")
+                if writer is not None:
+                    try:
+                        writer.stop()
+                    except Exception:
+                        logger.exception("Incomplete chat debug logging setup could not be cleaned up")
+                writer = None
+            _active_writer = writer
+    if active:
+        logger.warning("Chat debug logging is already active; reusing the existing writer")
+        yield
+        return
     try:
-        writer.start()
         yield
     finally:
-        try:
-            writer.stop()
-        finally:
-            with _active_lock:
-                _active_writer = None
+        if writer is not None:
+            try:
+                writer.stop()
+            except Exception:
+                logger.exception("Chat debug logging could not shut down cleanly")
+        with _active_lock:
+            _active_writer = None
 
 
 def write_debug_log(thread_id: str, event_type: str, data: Any, raw_token: Any = None) -> None:
@@ -200,4 +247,4 @@ def write_debug_log(thread_id: str, event_type: str, data: Any, raw_token: Any =
     try:
         writer.write(thread_id, event_type, data, raw_token)
     except Exception:
-        writer.queue_handler.dropped += 1
+        writer.note_dropped()

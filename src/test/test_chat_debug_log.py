@@ -5,6 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from api_view import chat_debug_log
 from api_view.chat_debug_log import chat_debug_logging, write_debug_log
 
 
@@ -74,3 +75,28 @@ async def test_writer_rotates_instead_of_growing_one_file(tmp_path, monkeypatch)
 
     assert path.exists()
     assert path.with_name(path.name + ".1").exists()
+
+
+@pytest.mark.asyncio
+async def test_unwritable_path_degrades_without_stopping_chat(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_DEBUG_LOG_ENABLED", "true")
+    file_path = tmp_path / "not-a-directory"
+    file_path.write_text("occupied", encoding="utf-8")
+
+    async with chat_debug_logging(file_path / "chat-stream.log"):
+        write_debug_log("thread-1", "TOKEN", {"content": "not written"})
+
+    assert file_path.is_file()
+
+
+@pytest.mark.asyncio
+async def test_dropped_records_are_reported_in_the_log(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_DEBUG_LOG_ENABLED", "true")
+    path = tmp_path / "chat-stream.log"
+
+    async with chat_debug_logging(path):
+        writer = chat_debug_log._active_writer
+        monkeypatch.setattr(writer, "write", lambda *args: (_ for _ in ()).throw(RuntimeError("write failed")))
+        write_debug_log("thread-1", "TOKEN", {"source": "main"})
+
+    assert '"event":"DEBUG_LOG_DROPPED","dropped":1' in path.read_text(encoding="utf-8")
