@@ -25,6 +25,7 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: npm run build
+      - run: npm audit --audit-level=high
   isolated-mysql:
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -58,13 +59,22 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - run: python -m pip install -r requirements.txt pytest pytest-asyncio pytest-subtests
+      - run: python -m pip install -r requirements-dev.txt
+      # requirements.txt installs the local editable project; --strict would reject "agent" as not-on-PyPI.
+      - run: python -m pip check
+      # orjson is pinned in pyproject.toml; review these four upstream advisories on every dependency bump.
+      - run: >-
+          pip-audit -r requirements.txt --progress-spinner off
+          --ignore-vuln PYSEC-2026-4403
+          --ignore-vuln PYSEC-2026-4404
+          --ignore-vuln PYSEC-2026-4405
+          --ignore-vuln PYSEC-2026-4406
       - run: python -m compileall -q src
       - name: Fixed scenarios, permissions, transactions and quality-loop regressions
         run: >-
           python -m pytest -q
           src/test/test_execution_integrity.py src/test/test_chat_run_status_api.py src/test/test_chat_debug_log.py
-          src/test/test_evaluation_worker.py
+          src/test/test_chat_erp_recovery.py src/test/test_pending_chat_history.py src/test/test_evaluation_worker.py
           src/test/test_evaluation_repository_mysql.py src/test/test_evaluation_end_to_end_mysql.py
           src/test/test_queue_metrics.py src/test/test_quality_loop.py src/test/test_workbench_analysis.py
           src/test/test_evaluation_trends.py
@@ -75,4 +85,4 @@ jobs:
           src/test/test_evaluation_comparison.py src/test/test_prompt_execution.py
           src/test/test_prompt_lifecycle.py src/test/test_request_routing.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py
-          src/test/test_standard_quote.py
+          src/test/test_standard_quote.py src/test/test_mcp_registration.py

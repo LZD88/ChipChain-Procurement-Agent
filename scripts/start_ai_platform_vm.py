@@ -40,7 +40,7 @@ def main():
     if gateway_enabled:
         stacks.append("/home/osb/chipchain-higress")
     for stack in stacks:
-        remote = f"cd {stack} && docker compose -f compose.vm.yml "
+        remote = f"cd {stack} && docker compose -f compose.yml "
         remote += "ps" if args.status else "up -d --pull never --wait --wait-timeout 120"
         result = subprocess.run([*command, remote], timeout=140)
         if result.returncode:

@@ -90,7 +90,7 @@ DeepAgents / LangGraph 编排层
 | Python | 3.11–3.13 | Agent、API、MCP 服务 |
 | DeepAgents | 0.7.18 | 主子 Agent、技能、文件后端、摘要 |
 | LangChain / LangGraph | 1.4.2 / 1.2.12 | 模型与工具抽象、状态图运行 |
-| FastAPI / FastMCP | 0.139.0 / 3.2.4 | Web API / ERP MCP 服务 |
+| FastAPI / FastMCP | 0.139.0 / 3.4.13 | Web API / ERP MCP 服务 |
 | NeMo Guardrails | 0.24.1 | 直接用户输入的策略检查 |
 | OpenSandbox SDK | 0.1.7 | 用户执行环境管理 |
 | MySQL checkpoint 组件 | 3.0.0 | LangGraph 检查点保存与恢复 |
@@ -498,7 +498,7 @@ ProcurementMultiAgent/
    ├─ mcp_server/                ERP MCP 服务及业务工具映射
    ├─ skills/                    主 Agent、分析、订单作用域技能
    ├─ test/                      当前测试与验证入口
-   ├─ deepagents_test/           框架和后端实验代码
+   ├─ deepagents_test/           框架实验；后端契约见 Lab
    └─ download/                  沙箱导出的本地文件
 ```
 
