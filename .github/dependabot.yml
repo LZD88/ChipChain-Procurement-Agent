@@ -50,23 +50,3 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
-  - package-ecosystem: docker-compose
-    directory: /ops/ai-platform
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 3
-    groups:
-      compose-images:
-        patterns: ['*']
-        update-types: [minor, patch]
-  - package-ecosystem: docker-compose
-    directory: /ops/higress
-    schedule:
-      interval: weekly
-      day: monday
-    open-pull-requests-limit: 3
-    groups:
-      compose-images:
-        patterns: ['*']
-        update-types: [minor, patch]

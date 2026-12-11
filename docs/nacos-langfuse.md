@@ -51,7 +51,7 @@ Nacos 进入配置列表，选择 public 命名空间、`CHIPCHAIN` 分组、`ch
 
 在 Agent 仓库用 `.venv/Scripts/python.exe start_web.py` 启动。启动器先管理 OpenSandbox 虚拟机，随后通过 SSH 启动 Nacos/Langfuse。辅助脚本 `scripts/start_ai_platform_vm.py --status` 查看服务状态；Windows 不调用本地 Docker。
 
-首次部署需将 `ops/ai-platform/compose.yml` 与仅本机保存的密钥配置放到虚拟机 `/home/osb/chipchain-ai-platform/`，镜像预先导入 Linux Docker Engine；脚本使用 `--pull never`，避免启动时依赖外部镜像仓库。虚拟机内 Compose 用户插件版本为 2.40.3。
+首次部署需将 `ops/ai-platform/compose.vm.yml` 与仅本机保存的密钥配置放到虚拟机 `/home/osb/chipchain-ai-platform/`，镜像预先导入 Linux Docker Engine；脚本使用 `--pull never`，避免启动时依赖外部镜像仓库。虚拟机内 Compose 用户插件版本为 2.40.3。
 
 SSH 使用项目 `.env` 中的 `AI_PLATFORM_SSH_TARGET/PORT/KEY`；项目通过本地 18848、13000、19090 端口访问 VM 内 Nacos、Langfuse 和对象存储。VirtualBox 端口转发仅监听 Windows 127.0.0.1。
 
