@@ -1,6 +1,7 @@
 import asyncio
 import importlib
 import json
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -21,9 +22,9 @@ from agent.decision_repository import DecisionRepository
 from agent.input_guard import InputSafetyError
 from agent.mysql_storage import CompatibleAIOMySQLSaver
 from agent.prompt_releases.repository import PromptRepository
-from api_view import auth
+from api_view import auth, chat_execution as chat_execution_module
 from api_view.api import chat
-from api_view.chat_execution import ChatExecution, MAX_BUFFERED_EVENTS
+from api_view.chat_execution import ChatExecution, MAX_BUFFERED_EVENTS, chat_execution_lifespan
 from api_view.request_diagnostics import RequestDiagnosticsMiddleware
 from test_decision_repository import make_evidence
 from test_prompt_execution import Model
@@ -392,6 +393,28 @@ async def test_partial_reply_that_cannot_be_saved_reports_failure(chat_app, prom
         assert events[-1]["type"] == "error"
         state = (await client.get(f"/api/chat-runs/{request_id}")).json()
         assert state["status"] == "failure"
+
+
+@pytest.mark.asyncio
+async def test_recovery_shutdown_is_bounded_when_task_ignores_first_cancel(monkeypatch):
+    monkeypatch.setattr(chat_execution_module, "RECOVERY_STOP_TIMEOUT_SECONDS", 0.05)
+    entered, cancelled, finished = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def recover(app, execution):
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            await asyncio.sleep(0.5)
+            finished.set()
+
+    started = time.monotonic()
+    async with chat_execution_lifespan(FastAPI(), recover):
+        await asyncio.wait_for(entered.wait(), 1)
+    assert time.monotonic() - started < 0.3
+    assert cancelled.is_set()
+    await asyncio.wait_for(finished.wait(), 1)
 
 
 @pytest.mark.asyncio
