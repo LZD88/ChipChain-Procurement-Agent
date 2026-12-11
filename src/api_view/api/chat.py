@@ -4,40 +4,39 @@
 提供流式对话接口、中断恢复接口和会话状态查询接口
 """
 
-import json
 import asyncio
 import uuid
 import re
-import hashlib
 import logging
 import time
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import dataclass
-from datetime import datetime, timezone
 from typing import AsyncGenerator
 
 import anyio
 from deepagents import create_deep_agent, DeepAgentState
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Query, Request, Response
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi.responses import JSONResponse
 from langgraph.types import Command
-from pydantic import BaseModel
-from starlette.types import Receive, Scope, Send
 
-from agent.schema import (
-    ChatRequest,
-    ChatResponse,
-    Message,
-)
+from agent.schema import ChatRequest
 from api_view.agent_loader import agent_loader
+from api_view.chat_approval import approval_action_identity, record_hitl_approval_requests, record_hitl_resume_events
 from api_view.chat_debug_log import chat_debug_logging, write_debug_log
+from api_view.chat_models import ChatRunStatus, ResumeRequest
+from api_view.chat_run_state import _ActiveChatRun, _ChatStreamingResponse, _track_preflight
+from api_view.chat_stream_support import (
+    AgentIdleTimeout, create_sse_message, current_subagent_name, extract_content_from_token,
+    extract_subagent_name, is_likely_uuid, parse_task_subagent_type, serialize_tool_result,
+    with_idle_timeout,
+)
 from api_view.chat_execution import ChatEvents, ChatExecution, chat_execution_lifespan
-from api_view.chat_erp_recovery import recover_erp_outcome
+from api_view.chat_recovery import ChatRecovery
+from api_view.chat_status_routes import router as chat_status_router
 from api_view.runtime_preparation import GraphLease
 from api_view.auth import require_same_origin_request, require_thread, require_user
 from agent.mysql_storage import mysql_storage
 from agent.chat_runs import (
-    ChatRun, ChatRunConflict, ChatRunKind, ChatRunOutcome, ChatRunRepository, ChatRunThreadNotFound, RecoveryClaim,
+    ChatRun, ChatRunConflict, ChatRunKind, ChatRunOutcome, ChatRunRepository, ChatRunThreadNotFound,
 )
 from agent.decision_repository import DecisionRepository
 from agent.input_guard import InputSafetyError, get_input_guard
@@ -66,369 +65,12 @@ AGENT_PREPARATION_TIMEOUT_SECONDS = 300
 AGENT_PREPARATION_PROGRESS_SECONDS = 10
 
 
-class AgentIdleTimeout(RuntimeError):
-    """Agent stopped producing stream events before the graph completed."""
-
-
-async def with_idle_timeout(iterator, seconds: int = 90):
-    """如果 Agent 长时间没有任何事件，结束流并向用户返回错误。"""
-    async_iterator = iterator.__aiter__()
-    while True:
-        try:
-            yield await asyncio.wait_for(async_iterator.__anext__(), timeout=seconds)
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise AgentIdleTimeout("智能助手响应超时，请重试。会话和问题已为您保留。") from exc
-
-def extract_subagent_name(namespace: tuple) -> str:
-    """
-    从 namespace 中提取子代理名称
-    """
-    for segment in namespace:
-        if segment.startswith("tools:"):
-            return segment.replace("tools:", "")
-    return "main"
-
-
-_SUBAGENT_TYPE_RE = re.compile(r'"subagent_type"\s*:\s*"([^"]+)"')
-
-
-def parse_task_subagent_type(args_str: str) -> str | None:
-    """从 task 工具的流式参数片段中解析被委派的子代理名称（subagent_type）。"""
-    match = _SUBAGENT_TYPE_RE.search(args_str or "")
-    return match.group(1) if match else None
-
-
-def current_subagent_name(subagent_stack: list) -> str | None:
-    """返回当前正在运行的子代理名称（栈顶即为最近入栈的子代理）。"""
-    return subagent_stack[-1] if subagent_stack else None
-
-
-def is_likely_uuid(text: str) -> bool:
-    """
-    判断文本是否大概率是 UUID（而非有意义的回复内容）
-    例如：3576bba4-42e5-a769-c2f7-ea8444829951
-    """
-    # UUID 格式：8-4-4-4-12
-    uuid_pattern = r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
-    return bool(re.match(uuid_pattern, text.strip()))
-
-
-def extract_content_from_token(token) -> str:
-    """
-    从 token 中提取文本内容
-
-    处理 token.content 可能是字符串、列表或其他类型的情况
-    过滤掉明显是 UUID 或无关标识符的内容
-    """
-    if not hasattr(token, 'content'):
-        return ""
-
-    content = token.content
-
-    # 如果 content 是字符串，直接返回
-    if isinstance(content, str):
-        # 过滤纯 UUID 内容
-        if is_likely_uuid(content):
-            return ""
-        return content
-
-    # 如果 content 是列表，尝试提取其中的文本
-    if isinstance(content, list):
-        text_parts = []
-        for item in content:
-            if isinstance(item, str):
-                text_parts.append(item)
-            elif isinstance(item, dict):
-                # 结构化内容：只提取 text 类型，忽略 image_url 等
-                item_type = item.get("type", "")
-                if item_type == "text":
-                    t = item.get("text", "")
-                    if not is_likely_uuid(t):
-                        text_parts.append(t)
-                elif item_type == "image_url":
-                    # 图片 URL 不提取为文本，由 serialize_tool_result 处理
-                    pass
-                elif "text" in item:
-                    t = item["text"]
-                    if not is_likely_uuid(str(t)):
-                        text_parts.append(str(t))
-                elif "content" in item:
-                    text_parts.append(str(item["content"]))
-            else:
-                text_parts.append(str(item))
-        return ''.join(text_parts)
-
-    # 其他类型转换为字符串
-    return str(content) if content is not None else ""
-
-
-def serialize_tool_result(content) -> dict:
-    """
-    将工具执行结果序列化为前端可用的结构化数据
-
-    处理 tool 消息的 content，可能是字符串、列表（包含文本和图片）
-    提取文本和图片数据，返回结构化字典
-    """
-    result = {"text": "", "images": []}
-
-    if isinstance(content, str):
-        result["text"] = content
-        # 提取 markdown 图片语法
-        for match in re.finditer(r'!\[.*?\]\((.*?)\)', content):
-            url = match.group(1)
-            if url not in result["images"]:
-                result["images"].append(url)
-
-    elif isinstance(content, list):
-        text_parts = []
-        for item in content:
-            if isinstance(item, str):
-                text_parts.append(item)
-            elif isinstance(item, dict):
-                item_type = item.get("type", "")
-                if item_type == "text":
-                    t = item.get("text", "")
-                    text_parts.append(t)
-                elif item_type == "image_url":
-                    image_url = item.get("image_url", {})
-                    url = image_url.get("url", "") if isinstance(image_url, dict) else str(image_url)
-                    if url:
-                        result["images"].append(url)
-                elif item_type == "image":
-                    image_data = item.get("data", "") or item.get("image_data", "")
-                    if image_data:
-                        result["images"].append(image_data)
-                elif "text" in item:
-                    text_parts.append(item["text"])
-                elif "content" in item:
-                    text_parts.append(str(item["content"]))
-                else:
-                    text_parts.append(str(item))
-            else:
-                text_parts.append(str(item))
-        result["text"] = ''.join(text_parts)
-    else:
-        result["text"] = str(content) if content is not None else ""
-
-    # 从文本中提取所有图片 URL（包括 markdown 语法和直链）
-    # 支持常见图片托管域名（即使 URL 不以图片扩展名结尾）
-    if result["text"]:
-        for match in re.finditer(r'!\[.*?\]\((.*?)\)', result["text"]):
-            url = match.group(1)
-            if url not in result["images"]:
-                result["images"].append(url)
-        # 也检测 data:image base64
-        for match in re.finditer(r'data:image/[^;]+;base64,[A-Za-z0-9+/=]+', result["text"]):
-            url = match.group(0)
-            if url not in result["images"]:
-                result["images"].append(url)
-
-    return result
-
-
-def create_sse_message(data: dict) -> str:
-    """创建 SSE 格式的消息"""
-    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
 # ============================================================
 # 中断恢复请求模型
 # ============================================================
 
-class ResumeRequest(BaseModel):
-    """中断恢复请求体，resume 字段的格式取决于中断类型：
-    - 数据补充中断: {"supplement": "用户自由文本输入"}
-    - HITL 审批中断: {"decisions": [{"type": "approve"}]} 或 [{"type": "reject"}]
-    """
-    resume: dict
-    request_id: uuid.UUID | None = None
-    model_config = {"extra": "forbid"}
 
 
-@dataclass
-class _ActiveChatRun:
-    user_id: str
-    request_id: uuid.UUID
-    repository: ChatRunRepository
-    lease_token: uuid.UUID
-    diagnostic_id: str
-    checkpoint_id: str | None = None
-    outcome: ChatRunOutcome | None = None
-    persisted: bool = False
-    suspended: bool = False
-
-    def suspend(self) -> None:
-        self.suspended = True
-
-    async def renew(self) -> bool:
-        return self.persisted or await self.repository.renew_lease(
-            self.user_id, self.request_id, lease_token=self.lease_token,
-        )
-
-    async def prepare_thread(self, thread_id: str, *, create_thread=False, project_id=None) -> None:
-        if not await self.repository.prepare_thread(
-            self.user_id, self.request_id, thread_id, lease_token=self.lease_token,
-            diagnostic_id=self.diagnostic_id, create=create_thread, project_id=project_id,
-        ):
-            raise HTTPException(409, "请求已失去执行权，请查看最新状态。")
-
-    async def attach_prompt(self, cur, request_id: str) -> bool:
-        return await self.repository.attach_prompt(
-            self.user_id, self.request_id, lease_token=self.lease_token, prompt_request_id=request_id, cur=cur,
-        )
-
-    async def start(self, thread_id: str) -> None:
-        if not await self.repository.start(self.user_id, self.request_id, thread_id, lease_token=self.lease_token):
-            await require_thread(thread_id, self.user_id)
-            raise HTTPException(409, "当前会话已有请求执行，或本次请求已失去执行权。")
-
-    async def store_result(self, thread_id: str, messages: list, outcome: ChatRunOutcome) -> bool:
-        if self.suspended:
-            return False
-        try:
-            return await self.repository.store_result(
-                self.user_id, self.request_id, thread_id, messages, outcome, lease_token=self.lease_token,
-            )
-        except Exception:
-            DIAGNOSTIC_WRITES.labels("chat_run_result_failed").inc()
-            return False
-
-    async def finish(self, outcome: ChatRunOutcome) -> None:
-        if self.persisted or self.suspended:
-            return
-        self.outcome = self.outcome or outcome
-        try:
-            with anyio.fail_after(3, shield=True):
-                self.persisted = await self.repository.finish(
-                    self.user_id, self.request_id, self.outcome, lease_token=self.lease_token,
-                )
-        except Exception:
-            DIAGNOSTIC_WRITES.labels("chat_run_finalize_failed").inc()
-        else:
-            if not self.persisted:
-                DIAGNOSTIC_WRITES.labels("chat_run_finalize_lost_lease").inc()
-
-
-class _ChatStreamingResponse(StreamingResponse):
-    def __init__(self, stream: AsyncGenerator[str, None] | ChatEvents):
-        super().__init__(stream, media_type="text/event-stream", headers={
-            "Cache-Control": "no-cache",
-            "Connection": "keep-alive",
-            "X-Accel-Buffering": "no",
-        })
-
-    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
-            await super().__call__(scope, receive, send)
-        finally:
-            if isinstance(self.body_iterator, ChatEvents):
-                self.body_iterator.disconnect()
-
-
-@asynccontextmanager
-async def _track_preflight(run: _ActiveChatRun | None, *, detached=False):
-    try:
-        yield
-    except asyncio.CancelledError:
-        if run and not detached:
-            run.suspend()
-        raise
-    except Exception:
-        if run:
-            await run.finish("failure")
-        raise
-
-
-def approval_action_identity(action: dict, thread_id: str, index: int) -> dict | None:
-    if action.get("name") != "order_create":
-        return None
-    arguments = action.get("args") or action.get("arguments") or {}
-    if not isinstance(arguments, dict):
-        return None
-    decision_id = arguments.get("decision_id") or arguments.get("decisionId")
-    if not isinstance(decision_id, str) or not decision_id.startswith("DEC-"):
-        return None
-    identity = json.dumps(
-        {"thread": thread_id, "index": index, "action": action.get("id"), "decision": decision_id},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    approval_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
-    return {"approval_id": approval_id, "decision_id": decision_id}
-
-
-async def record_hitl_approval_requests(
-    repository: DecisionRepository,
-    *,
-    thread_id: str,
-    user_id: str,
-    action_requests: list[dict],
-    prompt_metadata: dict | None = None,
-) -> int:
-    """Persist owner-scoped approval requests before exposing the approval UI."""
-    recorded = 0
-    for index, action in enumerate(action_requests):
-        approval = approval_action_identity(action, thread_id, index)
-        if approval is None:
-            continue
-        evidence = await repository.get_for_owner(approval["decision_id"], user_id)
-        if evidence is None or evidence.get("thread_id") != thread_id:
-            raise RuntimeError("订单审批引用的采购决策不属于当前会话")
-        await repository.append_event(
-            approval["decision_id"],
-            user_id,
-            "APPROVAL_REQUESTED",
-            actor_user_id=user_id,
-            event_key=f"approval-request:{approval['approval_id']}",
-            payload={
-                "approvalRequestId": approval["approval_id"],
-                "threadId": thread_id,
-                "action": "order_create",
-                **(prompt_metadata or {}),
-            },
-        )
-        recorded += 1
-    return recorded
-
-
-async def record_hitl_resume_events(
-    repository: DecisionRepository,
-    *,
-    thread_id: str,
-    user_id: str,
-    decisions: list[dict],
-) -> None:
-    """Atomically de-duplicate approval/rejection audit events at the evidence boundary."""
-    pending = await repository.pending_approvals_for_thread(
-        thread_id,
-        user_id,
-        limit=max(1, len(decisions)),
-    )
-    if len(pending) != len(decisions):
-        raise ValueError("审批请求不存在、已处理或与恢复数据不匹配")
-    for approval, decision in zip(pending, decisions, strict=True):
-        approval_id = (approval.get("payload") or {}).get("approvalRequestId")
-        if not approval_id:
-            raise ValueError("审批请求缺少可验证标识")
-        decision_type = decision["type"]
-        appended = await repository.append_event(
-            approval["decision_id"],
-            user_id,
-            "APPROVED" if decision_type == "approve" else "REJECTED",
-            actor_user_id=user_id,
-            event_key=f"approval-resolution:{approval_id}",
-            payload={
-                "approvalRequestId": approval_id,
-                "threadId": thread_id,
-                "decision": decision_type,
-                **{key: value for key, value in (approval.get("payload") or {}).items() if key in {"promptVersion", "promptFingerprint", "promptReleaseRevision"}},
-            },
-        )
-        if not appended:
-            raise ValueError("审批请求已处理，不允许重复恢复")
 
 
 # ============================================================
@@ -1296,134 +938,11 @@ async def _prepare_resume(thread_id, body, user_id, run):
     ), admission
 
 
-async def _recover_started_chat(claim: RecoveryClaim, run: _ActiveChatRun) -> ChatRunOutcome:
-    if claim.result_status is not None and not (claim.run.kind == "resume" and claim.result_status == "failure"):
-        return claim.result_status
-    thread_id = claim.run.thread_id
-    if not thread_id or not claim.diagnostic_id or claim.execution_phase != "started":
-        return "needs_review"
-    if not await mysql_storage.thread_belongs_to(thread_id, run.user_id):
-        return "needs_review"
-
-    interrupts = await agent_loader.get_pending_interrupts(thread_id, request_id=str(run.request_id))
-    if interrupts and all(isinstance(item.value, dict) for item in interrupts):
-        for item in interrupts:
-            actions = item.value.get("action_requests")
-            if actions:
-                if not isinstance(actions, list) or not all(
-                    isinstance(action, dict) and approval_action_identity(action, thread_id, index)
-                    for index, action in enumerate(actions)
-                ):
-                    return "needs_review"
-                await record_hitl_approval_requests(
-                    DecisionRepository(mysql_storage), thread_id=thread_id, user_id=run.user_id, action_requests=actions,
-                )
-            elif item.value.get("type") != "order_info_request":
-                return "needs_review"
-        return "interrupted"
-
-    if claim.run.kind == "resume":
-        order = await recover_erp_outcome(
-            mysql_storage, user_id=run.user_id, thread_id=thread_id, diagnostic_id=claim.diagnostic_id,
-        )
-        if order and order.status == "success":
-            messages = list(await mysql_storage.get_display_messages(thread_id) or [])
-            messages.append({
-                "id": f"recovered-{run.request_id}", "role": "assistant", "source": "system",
-                "requestId": run.diagnostic_id,
-                "content": f"服务恢复后已核对原采购单 {order.order_number}（订单 ID {order.order_id}）。",
-            })
-            if await run.store_result(thread_id, messages, "success"):
-                diagnostic = CURRENT_DIAGNOSTIC.get()
-                if diagnostic:
-                    diagnostic.link("decisionId", order.decision_id)
-                    diagnostic.link("orderId", order.order_id)
-                return "success"
-    return "needs_review"
-
-
-async def _recovered_chat_stream(claim: RecoveryClaim, run: _ActiveChatRun) -> AsyncGenerator[str, None]:
-    prompt = PromptRepository(mysql_storage)
-    admission = {"requestId": claim.prompt_request_id} if claim.prompt_request_id else None
-    async with _track_preflight(run, detached=True):
-        if claim.execution_phase != "preflight" or claim.payload is None:
-            try:
-                outcome = await _recover_started_chat(claim, run)
-            except Exception:
-                logger.exception("Unable to verify a previously started chat job")
-                outcome = "needs_review"
-            if admission:
-                sample_outcome = outcome if outcome in {"success", "interrupted"} else "failure"
-                await prompt.finalize(admission, sample_outcome,
-                                      {"reason": "chat_process_restart", "recoveredOutcome": outcome})
-            run.outcome = outcome
-            return
-
-        if admission:
-            await prompt.finalize(admission, "interrupted" if claim.run.kind == "resume" else "cancelled",
-                                  {"reason": "chat_preflight_restart"})
-        thread_id = claim.run.thread_id
-        if ((claim.original_thread_id and claim.original_thread_id != thread_id)
-                or (claim.diagnostic_id and thread_id is None)):
-            run.outcome = "needs_review"
-            return
-        if claim.run.kind == "resume":
-            if not thread_id or not claim.checkpoint_id:
-                run.outcome = "needs_review"
-                return
-            stream, _ = await _prepare_resume(thread_id, claim.payload, run.user_id, run)
-        else:
-            stream, _ = await _prepare_send(
-                claim.payload["message"], thread_id, claim.payload.get("project_id"), run.user_id, run,
-            )
-        async with aclosing(stream):
-            async for event in stream:
-                yield event
-
-
-async def _recover_chat_batch(execution: ChatExecution, app: FastAPI | None = None) -> int:
-    repo = ChatRunRepository(mysql_storage)
-    lease_token = uuid.uuid4()
-    capacity = execution.recovery_capacity()
-    if not capacity:
-        return 0
-    claims = await repo.take_expired(lease_token=lease_token, limit=capacity)
-    for claim in claims:
-        diagnostic = RequestDiagnostic()
-        diagnostic.request_id = claim.diagnostic_id or diagnostic.request_id
-        diagnostic.owner = claim.user_id
-        diagnostic.thread_id = claim.run.thread_id
-        run = _ActiveChatRun(claim.user_id, claim.run.request_id, repo, lease_token,
-                             diagnostic.request_id, claim.checkpoint_id)
-        writer = getattr(app.state, "diagnostic_store", None) if app else None
-
-        def finish_recovered_diagnostic(current=diagnostic, sink=writer):
-            if sink:
-                sink.submit(current.finish())
-
-        diagnostic_token = CURRENT_DIAGNOSTIC.set(diagnostic)
-        usage_token = CURRENT_USAGE.set(diagnostic.usage)
-        try:
-            events = _start_chat_job(
-                execution, _recovered_chat_stream(claim, run), run, finish_diagnostic=finish_recovered_diagnostic,
-                recovering=True,
-            )
-            events.disconnect()
-        except RuntimeError:
-            logger.exception("Unable to start a recovered chat job")
-        finally:
-            CURRENT_USAGE.reset(usage_token)
-            CURRENT_DIAGNOSTIC.reset(diagnostic_token)
-    return len(claims)
-
-
 async def recover_chat_runs(app: FastAPI, execution: ChatExecution) -> None:
-    while True:
-        try:
-            await _recover_chat_batch(execution, app)
-        except Exception:
-            logger.exception("Unable to recover interrupted chat jobs")
-        await asyncio.sleep(5)
+    recovery = ChatRecovery(
+        mysql_storage, agent_loader, _prepare_send, _prepare_resume, _start_chat_job, _track_preflight,
+    )
+    await recovery.run_forever(app, execution)
 
 
 @router.post("/chat/stream")
@@ -1466,111 +985,4 @@ async def chat_resume(thread_id: str, request: ResumeRequest, http_request: Requ
         return _chat_response(http_request, stream, run, prompt_admission=admission)
 
 
-class ChatRunStatus(BaseModel):
-    request_id: uuid.UUID
-    kind: ChatRunKind
-    thread_id: str | None
-    status: str
-    created_at: datetime
-    updated_at: datetime
-
-    @classmethod
-    def from_run(cls, run: ChatRun) -> "ChatRunStatus":
-        return cls(
-            request_id=run.request_id,
-            kind=run.kind,
-            thread_id=run.thread_id,
-            status=run.status,
-            created_at=run.created_at.replace(tzinfo=timezone.utc),
-            updated_at=run.updated_at.replace(tzinfo=timezone.utc),
-        )
-
-
-@router.get("/chat-runs/{request_id}")
-async def get_chat_run_status(
-    request_id: uuid.UUID, response: Response, user_id: str = Depends(require_user),
-) -> ChatRunStatus:
-    """Return persisted request status to its owner."""
-    run = await ChatRunRepository(mysql_storage).get(user_id, request_id)
-    if run is None:
-        raise HTTPException(404, "请求不存在", headers={"Cache-Control": "no-store"})
-    response.headers["Cache-Control"] = "no-store"
-    return ChatRunStatus.from_run(run)
-
-
-@router.post("/chat-runs/{request_id}/cancel", responses={202: {"model": ChatRunStatus}})
-async def cancel_chat_run(
-    request_id: uuid.UUID, http_request: Request, response: Response, user_id: str = Depends(require_user),
-) -> ChatRunStatus:
-    """Request a stop of the caller's live generation and leave approval execution intact."""
-    state = await get_chat_run_status(request_id, response, user_id)
-    if state.status not in {"claimed", "running"}:
-        return state
-    if state.kind == "resume":
-        raise HTTPException(409, detail={
-            "code": "chat_resume_in_progress", "message": "确认已提交，请等待处理结果。",
-        })
-    if http_request.app.state.chat_execution.cancel(user_id, request_id):
-        response.status_code = 202
-        response.headers["Location"] = http_request.url_for("get_chat_run_status", request_id=str(request_id)).path
-        return state
-    state = await get_chat_run_status(request_id, response, user_id)
-    if state.status not in {"claimed", "running"}:
-        return state
-    raise HTTPException(409, detail={
-        "code": "chat_run_not_cancellable", "message": "当前无法停止生成，请查询最新状态。",
-    })
-
-
-@router.get("/chat/{thread_id}")
-async def get_chat_state(thread_id: str, user_id: str = Depends(require_thread)):
-    """获取会话状态"""
-    try:
-        messages = await agent_loader.get_current_messages(thread_id)
-
-        message_list = []
-        for i, msg in enumerate(messages):
-            message = Message(
-                id=f"msg-{i}",
-                role=msg.get("role", "assistant"),
-                content=msg.get("content", ""),
-                created_at=datetime.now(),
-                tool_calls=msg.get("tool_calls"),
-                tool_call_id=msg.get("tool_call_id"),
-            )
-            message_list.append(message)
-
-        return ChatResponse(
-            thread_id=thread_id,
-            messages=message_list
-        )
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
-
-
-@router.get("/chat/{thread_id}/history")
-async def get_chat_history(
-    thread_id: str,
-    limit: int = Query(50, ge=1, le=100),
-    user_id: str = Depends(require_thread),
-):
-    """获取会话历史状态列表"""
-    try:
-        states = await agent_loader.get_state_history(thread_id, limit)
-
-        return {
-            "thread_id": thread_id,
-            "states": [
-                {
-                    "config": state.config,
-                    "values": state.values,
-                    "created_at": state.created_at,
-                    "parent_config": state.parent_config
-                }
-                for state in states
-            ]
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+router.include_router(chat_status_router)

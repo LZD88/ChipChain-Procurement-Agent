@@ -25,6 +25,7 @@ from agent.prompt_releases.repository import PromptRepository
 from api_view import auth, chat_execution as chat_execution_module
 from api_view.api import chat
 from api_view.chat_execution import ChatExecution, MAX_BUFFERED_EVENTS, chat_execution_lifespan
+from api_view.chat_recovery import ChatRecovery
 from api_view.request_diagnostics import RequestDiagnosticsMiddleware
 from test_decision_repository import make_evidence
 from test_prompt_execution import Model
@@ -394,6 +395,13 @@ async def test_partial_reply_that_cannot_be_saved_reports_failure(chat_app, prom
         state = (await client.get(f"/api/chat-runs/{request_id}")).json()
         assert state["status"] == "failure"
 
+
+@pytest.mark.asyncio
+async def test_recovery_service_honors_a_persisted_terminal_status():
+    recovery = ChatRecovery(None, None, None, None, None, None)
+    claim = SimpleNamespace(result_status="success", run=SimpleNamespace(kind="chat"))
+
+    assert await recovery._recover_started_chat(claim, SimpleNamespace()) == "success"
 
 @pytest.mark.asyncio
 async def test_recovery_shutdown_is_bounded_when_task_ignores_first_cancel(monkeypatch):

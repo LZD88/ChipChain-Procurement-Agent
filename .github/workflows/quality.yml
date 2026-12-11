@@ -72,7 +72,7 @@ jobs:
         run: >-
           python -m pytest -q
           src/test/test_execution_integrity.py src/test/test_chat_run_status_api.py src/test/test_chat_debug_log.py
-          src/test/test_evaluation_worker.py
+          src/test/test_chat_erp_recovery.py src/test/test_pending_chat_history.py src/test/test_evaluation_worker.py
           src/test/test_evaluation_repository_mysql.py src/test/test_evaluation_end_to_end_mysql.py
           src/test/test_queue_metrics.py src/test/test_quality_loop.py src/test/test_workbench_analysis.py
           src/test/test_evaluation_trends.py
