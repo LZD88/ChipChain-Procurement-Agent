@@ -9,7 +9,7 @@ updates:
     ignore:
       # aiomysql 0.3.2 is incompatible with the PyMySQL 1.2.x byte-escaping API.
       - dependency-name: PyMySQL
-        versions: ['>=1.2.0']
+        versions: ['>=1.2.0,<2.0.0']
     groups:
       python-runtime:
         patterns: ['*']
@@ -50,3 +50,23 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
+  - package-ecosystem: docker-compose
+    directory: /ops/ai-platform
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      compose-images:
+        patterns: ['*']
+        update-types: [minor, patch]
+  - package-ecosystem: docker-compose
+    directory: /ops/higress
+    schedule:
+      interval: weekly
+      day: monday
+    open-pull-requests-limit: 3
+    groups:
+      compose-images:
+        patterns: ['*']
+        update-types: [minor, patch]

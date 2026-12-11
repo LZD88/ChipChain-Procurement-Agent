@@ -24,7 +24,7 @@ from agent.schema import (
 )
 from agent.session_listing import list_sessions
 from api_view.agent_loader import agent_loader
-from api_view.api.chat import approval_action_identity
+from api_view.chat_approval import approval_action_identity
 from api_view.auth import require_same_origin_request, require_thread, require_user
 from agent.mysql_storage import mysql_storage
 from agent.prompt_releases.repository import PromptRepository, enabled as releases_enabled

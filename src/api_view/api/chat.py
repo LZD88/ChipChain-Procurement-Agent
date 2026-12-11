@@ -20,7 +20,7 @@ from langgraph.types import Command
 
 from agent.schema import ChatRequest
 from api_view.agent_loader import agent_loader
-from api_view.chat_approval import approval_action_identity, record_hitl_approval_requests, record_hitl_resume_events
+from api_view.chat_approval import record_hitl_approval_requests, record_hitl_resume_events
 from api_view.chat_debug_log import chat_debug_logging, write_debug_log
 from api_view.chat_models import ChatRunStatus, ResumeRequest
 from api_view.chat_run_state import _ActiveChatRun, _ChatStreamingResponse, _track_preflight
@@ -49,7 +49,6 @@ from agent.prompt_releases.usage import UsageRecorder, CURRENT_USAGE
 from agent.diagnostics import CURRENT_DIAGNOSTIC, DIAGNOSTIC_WRITES, current_stage
 
 
-logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager

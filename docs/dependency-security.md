@@ -20,4 +20,6 @@ CI 中执行：
 
 `filelock 4.5.0` 是 `huggingface_hub` 的间接依赖，显式固定用于保证解析、扫描和复现一致；升级时继续执行 `pip check` 和 `pip-audit`。
 
+Dependabot 阻止 `PyMySQL >=1.2.0,<2.0.0`，因为 `aiomysql 0.3.2` 与 PyMySQL 1.2.x 的字节转义 API 不兼容。`aiomysql` 支持 PyMySQL 1.2.x 后移除该例外。
+
 不要让 Dependabot 自动合并安全相关 PR；仍要运行相关测试和 OCR。
