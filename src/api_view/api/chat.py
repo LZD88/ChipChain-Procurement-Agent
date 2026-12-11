@@ -29,14 +29,14 @@ from api_view.chat_stream_support import (
     extract_subagent_name, is_likely_uuid, parse_task_subagent_type, serialize_tool_result,
     with_idle_timeout,
 )
-from api_view.chat_execution import ChatEvents, ChatExecution, chat_execution_lifespan
+from api_view.chat_execution import ChatExecution, chat_execution_lifespan
 from api_view.chat_recovery import ChatRecovery
 from api_view.chat_status_routes import router as chat_status_router
 from api_view.runtime_preparation import GraphLease
 from api_view.auth import require_same_origin_request, require_thread, require_user
 from agent.mysql_storage import mysql_storage
 from agent.chat_runs import (
-    ChatRun, ChatRunConflict, ChatRunKind, ChatRunOutcome, ChatRunRepository, ChatRunThreadNotFound,
+    ChatRunConflict, ChatRunKind, ChatRunRepository, ChatRunThreadNotFound,
 )
 from agent.decision_repository import DecisionRepository
 from agent.input_guard import InputSafetyError, get_input_guard
@@ -46,7 +46,7 @@ from agent.request_classifier import resolve_request_route
 from agent.runtime_config import RuntimeConfig
 from agent.prompt_releases.repository import PromptRepository, enabled as prompt_releases_enabled, ReleaseConflict
 from agent.prompt_releases.usage import UsageRecorder, CURRENT_USAGE
-from agent.diagnostics import CURRENT_DIAGNOSTIC, DIAGNOSTIC_WRITES, RequestDiagnostic, current_stage
+from agent.diagnostics import CURRENT_DIAGNOSTIC, DIAGNOSTIC_WRITES, current_stage
 
 
 logger = logging.getLogger(__name__)
