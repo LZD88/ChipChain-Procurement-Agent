@@ -17,7 +17,7 @@ dependencies = [
     "aiomysql==0.3.2",
     # aiomysql 0.3.2 与 PyMySQL 1.2.x 的字节转义 API 不兼容。
     "PyMySQL==1.1.2",
-    "opensandbox==0.1.7",
+    "opensandbox==1.3.0",
     "fastapi==0.139.0",
     "uvicorn[standard]==0.42.0",
     "fastmcp==3.4.13",
