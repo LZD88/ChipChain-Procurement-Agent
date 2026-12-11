@@ -6,9 +6,17 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    ignore:
+      # aiomysql 0.3.2 is incompatible with the PyMySQL 1.2.x byte-escaping API.
+      - dependency-name: PyMySQL
+        versions: ['>=1.2.0']
     groups:
       python-runtime:
         patterns: ['*']
+        exclude-patterns: ['langchain*', 'langgraph*', 'deepagents']
+        update-types: [minor, patch]
+      langchain-stack:
+        patterns: ['langchain*', 'langgraph*', 'deepagents']
         update-types: [minor, patch]
   - package-ecosystem: npm
     directory: /frontend
@@ -26,6 +34,10 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 3
+    groups:
+      github-actions-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]
   - package-ecosystem: docker
     directory: /
     schedule:

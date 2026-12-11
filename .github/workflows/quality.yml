@@ -60,6 +60,8 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements-dev.txt
+      # requirements.txt installs the local editable project; --strict would reject "agent" as not-on-PyPI.
+      - run: python -m pip check
       # orjson is pinned in pyproject.toml; review these four upstream advisories on every dependency bump.
       - run: >-
           pip-audit -r requirements.txt --progress-spinner off
@@ -83,4 +85,4 @@ jobs:
           src/test/test_evaluation_comparison.py src/test/test_prompt_execution.py
           src/test/test_prompt_lifecycle.py src/test/test_request_routing.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py
-          src/test/test_standard_quote.py
+          src/test/test_standard_quote.py src/test/test_mcp_registration.py

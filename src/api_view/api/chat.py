@@ -26,7 +26,7 @@ from api_view.chat_models import ChatRunStatus, ResumeRequest
 from api_view.chat_run_state import _ActiveChatRun, _ChatStreamingResponse, _track_preflight
 from api_view.chat_stream_support import (
     AgentIdleTimeout, create_sse_message, current_subagent_name, extract_content_from_token,
-    extract_subagent_name, is_likely_uuid, parse_task_subagent_type, serialize_tool_result,
+    extract_subagent_name, parse_task_subagent_type, serialize_tool_result,
     with_idle_timeout,
 )
 from api_view.chat_execution import ChatExecution, chat_execution_lifespan
