@@ -100,3 +100,18 @@ async def test_dropped_records_are_reported_in_the_log(tmp_path, monkeypatch):
         write_debug_log("thread-1", "TOKEN", {"source": "main"})
 
     assert '"event":"DEBUG_LOG_DROPPED","dropped":1' in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.asyncio
+async def test_nested_context_does_not_stop_the_owner(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENT_DEBUG_LOG_ENABLED", "true")
+    path = tmp_path / "chat-stream.log"
+
+    async with chat_debug_logging(path):
+        async with chat_debug_logging(path):
+            write_debug_log("thread-inner", "INNER", {"source": "main"})
+        write_debug_log("thread-owner", "OWNER", {"source": "main"})
+
+    raw = path.read_text(encoding="utf-8")
+    assert '"event":"INNER"' in raw
+    assert '"event":"OWNER"' in raw

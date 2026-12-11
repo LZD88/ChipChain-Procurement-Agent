@@ -28,6 +28,7 @@ _CONTENT_KEY_PARTS = (
 
 logger = logging.getLogger(__name__)
 _active_writer: "_AsyncDebugWriter | None" = None
+_active_users = 0
 _active_lock = threading.Lock()
 
 
@@ -198,17 +199,18 @@ async def chat_debug_logging(
     path: str | Path | None = None, *, max_bytes: int = _DEFAULT_MAX_BYTES,
     backup_count: int = _DEFAULT_BACKUP_COUNT,
 ):
-    global _active_writer
+    global _active_writer, _active_users
     if not _enabled():
         yield
         return
     configured = path or os.getenv("AGENT_DEBUG_LOG_PATH", "").strip() or _DEFAULT_PATH
-    active = False
-    writer = None
+    attached = False
     with _active_lock:
         if _active_writer is not None:
-            active = True
+            _active_users += 1
+            attached = True
         else:
+            writer = None
             try:
                 writer = _AsyncDebugWriter(
                     Path(configured), max_bytes=max_bytes, backup_count=backup_count,
@@ -221,22 +223,26 @@ async def chat_debug_logging(
                         writer.stop()
                     except Exception:
                         logger.exception("Incomplete chat debug logging setup could not be cleaned up")
-                writer = None
-            _active_writer = writer
-    if active:
-        logger.warning("Chat debug logging is already active; reusing the existing writer")
+            else:
+                _active_writer = writer
+                _active_users = 1
+                attached = True
+    if not attached:
         yield
         return
     try:
         yield
     finally:
+        writer = None
+        with _active_lock:
+            _active_users = max(0, _active_users - 1)
+            if _active_users == 0:
+                writer, _active_writer = _active_writer, None
         if writer is not None:
             try:
                 writer.stop()
             except Exception:
                 logger.exception("Chat debug logging could not shut down cleanly")
-        with _active_lock:
-            _active_writer = None
 
 
 def write_debug_log(thread_id: str, event_type: str, data: Any, raw_token: Any = None) -> None:
