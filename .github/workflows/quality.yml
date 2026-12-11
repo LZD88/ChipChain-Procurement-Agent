@@ -60,7 +60,7 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements.txt pytest pytest-asyncio pytest-subtests pip-audit
-      # orjson 3.13.0 is the latest release and these four advisories currently have no fixed version.
+      # orjson is pinned in pyproject.toml; review these four upstream advisories on every dependency bump.
       - run: >-
           pip-audit -r requirements.txt --progress-spinner off
           --ignore-vuln PYSEC-2026-4403
