@@ -9,7 +9,6 @@ import asyncio
 import uuid
 import re
 import os
-import tempfile
 import hashlib
 import logging
 import time
@@ -32,6 +31,7 @@ from agent.schema import (
     Message,
 )
 from api_view.agent_loader import agent_loader
+from api_view.chat_debug_log import chat_debug_logging, write_debug_log
 from api_view.chat_execution import ChatEvents, ChatExecution, chat_execution_lifespan
 from api_view.chat_erp_recovery import recover_erp_outcome
 from api_view.runtime_preparation import GraphLease
@@ -56,8 +56,9 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def _chat_lifespan(app: FastAPI):
-    async with chat_execution_lifespan(app, recover_chat_runs):
-        yield
+    async with chat_debug_logging():
+        async with chat_execution_lifespan(app, recover_chat_runs):
+            yield
 
 
 router = APIRouter(dependencies=[Depends(require_same_origin_request)], lifespan=_chat_lifespan)
@@ -80,48 +81,6 @@ async def with_idle_timeout(iterator, seconds: int = 90):
             return
         except TimeoutError as exc:
             raise AgentIdleTimeout("智能助手响应超时，请重试。会话和问题已为您保留。") from exc
-
-# 调试日志文件路径（在项目根目录的 temp 文件夹下）
-DEBUG_LOG_DIR = os.path.join(tempfile.gettempdir(), "deepagent_debug")
-os.makedirs(DEBUG_LOG_DIR, exist_ok=True)
-
-
-def get_debug_log_path(thread_id: str) -> str:
-    """获取当前会话的调试日志文件路径"""
-    safe_id = thread_id.replace("/", "_").replace("\\", "_")[:50]
-    return os.path.join(DEBUG_LOG_DIR, f"stream_{safe_id}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log")
-
-
-def write_debug_log(filepath: str, event_type: str, data: dict, raw_token: object = None):
-    """写入调试日志"""
-    try:
-        with open(filepath, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now().isoformat()}] {event_type}\n")
-            f.write(f"  data: {json.dumps(data, ensure_ascii=False, default=str)[:2000]}\n")
-            if raw_token is not None:
-                token_info = {}
-                if hasattr(raw_token, 'type'):
-                    token_info['type'] = raw_token.type
-                if hasattr(raw_token, 'name'):
-                    token_info['name'] = raw_token.name
-                if hasattr(raw_token, 'content'):
-                    c = raw_token.content
-                    if isinstance(c, str):
-                        token_info['content_preview'] = c[:500]
-                    elif isinstance(c, list):
-                        token_info['content_len'] = len(c)
-                        token_info['content_preview'] = str(c)[:500]
-                    else:
-                        token_info['content_preview'] = str(c)[:500]
-                if hasattr(raw_token, 'tool_call_chunks') and raw_token.tool_call_chunks:
-                    token_info['tool_call_chunks'] = str(raw_token.tool_call_chunks)[:500]
-                if hasattr(raw_token, 'id'):
-                    token_info['id'] = raw_token.id
-                f.write(f"  token: {json.dumps(token_info, ensure_ascii=False, default=str)[:2000]}\n")
-            f.write("\n")
-    except Exception:
-        pass  # 调试日志失败不影响主流程
-
 
 def extract_subagent_name(namespace: tuple) -> str:
     """
@@ -588,7 +547,7 @@ async def stream_chat_response(
     subagent_stack = []
 
     display_messages = []
-    debug_log = None
+    debug_context = thread_id
     try:
         # ---- 根据模式构建 input 和 display_messages ----
         if resume_data is not None:
@@ -608,15 +567,13 @@ async def stream_chat_response(
                     "content": message,
                 })
 
-        # 创建调试日志文件
-        debug_log = get_debug_log_path(thread_id)
 
         def _last_display_is_assistant():
             return (display_messages and
                     display_messages[-1]["role"] == "assistant" and
                     (not diagnostic or display_messages[-1].get('requestId') == diagnostic.request_id))
 
-        write_debug_log(debug_log, "STREAM_START", {
+        write_debug_log(debug_context, "STREAM_START", {
             "message": message,
             "thread_id": thread_id,
             "is_resume": resume_data is not None,
@@ -715,7 +672,7 @@ async def stream_chat_response(
                 except TimeoutError as exc:
                     raise RuntimeError("待确认事项保存超时，请重新打开会话核对状态。") from exc
                 interrupt_events = []
-                write_debug_log(debug_log, "INTERRUPT_DETECTED", {
+                write_debug_log(debug_context, "INTERRUPT_DETECTED", {
                     "count": len(interrupts),
                 })
 
@@ -738,7 +695,7 @@ async def stream_chat_response(
                             "review_configs": interrupt_value.get("review_configs", []),
                             "thread_id": thread_id,
                         })
-                        write_debug_log(debug_log, "INTERRUPT_HITL", {
+                        write_debug_log(debug_context, "INTERRUPT_HITL", {
                             "actions": [a["name"] for a in interrupt_value["action_requests"]],
                         })
 
@@ -751,7 +708,7 @@ async def stream_chat_response(
                             "collected_data": interrupt_value["collected_data"],
                             "thread_id": thread_id,
                         })
-                        write_debug_log(debug_log, "INTERRUPT_SUPPLEMENT", {
+                        write_debug_log(debug_context, "INTERRUPT_SUPPLEMENT", {
                             "missing_fields": interrupt_value["missing_fields"],
                         })
 
@@ -781,7 +738,7 @@ async def stream_chat_response(
                          else await agent_loader.save_display_messages(thread_id, cleaned))
                 if run and not saved:
                     raise RuntimeError("待确认消息保存失败，请查看会话状态。")
-                write_debug_log(debug_log, "SAVE_DISPLAY_INTERRUPT", {
+                write_debug_log(debug_context, "SAVE_DISPLAY_INTERRUPT", {
                     "thread_id": thread_id,
                     "message_count": len(cleaned),
                 })
@@ -819,7 +776,7 @@ async def stream_chat_response(
             else:
                 source = "main"
 
-            write_debug_log(debug_log, "RAW_CHUNK", {
+            write_debug_log(debug_context, "RAW_CHUNK", {
                 "ns": list(namespace),
                 "source": source,
             }, raw_token=token)
@@ -862,7 +819,7 @@ async def stream_chat_response(
                             "tool_status": "calling"
                         })
 
-                        write_debug_log(debug_log, "TOOL_START", {
+                        write_debug_log(debug_context, "TOOL_START", {
                             "name": tool_chunk['name'],
                             "source": source,
                             "active_tools": len(tool_calls)
@@ -936,7 +893,7 @@ async def stream_chat_response(
                         dm["tool_status"] = "done"
                         break
 
-                write_debug_log(debug_log, "TOOL_RESULT", {
+                write_debug_log(debug_context, "TOOL_RESULT", {
                     "tool_name": tool_name,
                     "tool_id": tool_id,
                     "text_preview": serialized["text"][:300],
@@ -976,7 +933,7 @@ async def stream_chat_response(
                     "content": content_text,
                     "source": source
                 })
-                write_debug_log(debug_log, "TOKEN", {
+                write_debug_log(debug_context, "TOKEN", {
                     "content": content_text[:200],
                     "source": source
                 })
@@ -1012,13 +969,13 @@ async def stream_chat_response(
                  else await agent_loader.save_display_messages(thread_id, all_messages))
         if run and not saved:
             raise RuntimeError("回复保存失败，请查看会话状态。")
-        write_debug_log(debug_log, "SAVE_DISPLAY", {
+        write_debug_log(debug_context, "SAVE_DISPLAY", {
             "thread_id": thread_id,
             "total_count": len(all_messages)
         })
 
         # 流结束，发送 done 事件
-        write_debug_log(debug_log, "STREAM_DONE", {
+        write_debug_log(debug_context, "STREAM_DONE", {
             "thread_id": thread_id,
             "total_content_len": len(collected_content)
         })
@@ -1073,7 +1030,7 @@ async def stream_chat_response(
             ]
             saved = (await run.store_result(thread_id, partial_messages, "partial") if run
                      else await agent_loader.save_display_messages(thread_id, partial_messages))
-            write_debug_log(debug_log, "STREAM_PARTIAL_TIMEOUT", {
+            write_debug_log(debug_context, "STREAM_PARTIAL_TIMEOUT", {
                 "thread_id": thread_id,
                 "content_len": len(collected_content),
                 "has_completed_tool": has_completed_tool,
@@ -1097,7 +1054,7 @@ async def stream_chat_response(
                 await run.store_result(thread_id, display_messages, "failure")
             else:
                 await agent_loader.save_display_messages(thread_id, display_messages)
-        write_debug_log(debug_log, "STREAM_ERROR", {"error": str(e)})
+        write_debug_log(debug_context, "STREAM_ERROR", {"error": str(e)})
         observation.finish("failure")
         if run:
             run.outcome = "failure"
@@ -1109,7 +1066,7 @@ async def stream_chat_response(
                 await run.store_result(thread_id, display_messages, "failure")
             else:
                 await agent_loader.save_display_messages(thread_id, display_messages)
-        write_debug_log(debug_log, "STREAM_ERROR", {"error": str(e)})
+        write_debug_log(debug_context, "STREAM_ERROR", {"error": str(e)})
         observation.finish("failure")
         if run:
             run.outcome = "failure"
