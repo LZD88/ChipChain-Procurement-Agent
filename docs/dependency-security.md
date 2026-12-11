@@ -1,0 +1,21 @@
+# 依赖安全
+
+四个仓库都启用了每周 Dependabot，更新范围包括运行时依赖和 GitHub Actions。
+
+CI 中执行：
+
+- Agent：`npm audit --audit-level=high`，以及对 `requirements.txt` 执行 `pip-audit`
+- Backend Lab：对 `requirements.txt` 执行 `pip-audit`
+- Observability：对 `requirements.txt` 执行 `pip-audit`
+- ERP：Dependabot 跟踪 Maven 与 Actions；测试和构建由 `verify.yml` 覆盖
+
+## 当前例外
+
+`orjson 3.13.0` 是当前最新版本。以下 4 条公告目前没有可用的修复版本，CI 显式忽略并在 Dependabot 出现新版本时重新评估：
+
+- `PYSEC-2026-4403`
+- `PYSEC-2026-4404`
+- `PYSEC-2026-4405`
+- `PYSEC-2026-4406`
+
+不要让 Dependabot 自动合并安全相关 PR；仍要运行相关测试和 OCR。
