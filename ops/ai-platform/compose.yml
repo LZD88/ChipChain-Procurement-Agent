@@ -91,7 +91,7 @@ services:
       retries: 24
       start_period: 90s
   langfuse-worker:
-    image: ghcr.io/langfuse/langfuse-worker:3.148.0
+    image: ghcr.io/langfuse/langfuse-worker:4.97.0
     restart: unless-stopped
     mem_limit: 1000m
     logging: *logging
