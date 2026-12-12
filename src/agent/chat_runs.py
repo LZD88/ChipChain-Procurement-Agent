@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 from uuid import UUID
 
@@ -276,3 +277,25 @@ class ChatRunRepository:
                 (outcome, user_id, str(request_id), str(lease_token)),
             )
             return cur.rowcount == 1
+
+    async def purge_terminal(
+        self,
+        *,
+        now: datetime | None = None,
+        retention_days: int | None = None,
+        limit: int = 100,
+    ) -> int:
+        """Delete old terminal requests without touching claims eligible for recovery."""
+        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+        if retention_days is None:
+            retention_days = int(os.getenv("CHAT_RUN_RETENTION_DAYS", "30"))
+        if retention_days < 1 or limit < 1 or limit > 1000:
+            raise ValueError("invalid chat run retention configuration")
+        cutoff = now - timedelta(days=retention_days)
+        async with self.storage.cursor() as cur:
+            await cur.execute(
+                "DELETE FROM chat_runs WHERE status NOT IN ('claimed','running') "
+                "AND updated_at < %s ORDER BY updated_at,request_id LIMIT %s",
+                (cutoff, limit),
+            )
+            return cur.rowcount

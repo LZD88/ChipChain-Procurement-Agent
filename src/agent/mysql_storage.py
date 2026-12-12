@@ -125,6 +125,7 @@ _CHAT_RUN_LEASE_COLUMNS = {
     "result_status": "VARCHAR(16) NULL",
 }
 _CHAT_RUN_RECOVERY_INDEX = "idx_chat_run_recovery (status, lease_expires_at, updated_at)"
+_CHAT_RUN_RETENTION_INDEX = "idx_chat_run_retention (status, updated_at)"
 
 
 APPLICATION_DDL = {
@@ -178,6 +179,7 @@ APPLICATION_DDL = {
         {', '.join(f'{name} {definition}' for name, definition in _CHAT_RUN_LEASE_COLUMNS.items())},
         PRIMARY KEY (user_id, request_id),
         INDEX {_CHAT_RUN_RECOVERY_INDEX},
+        INDEX {_CHAT_RUN_RETENTION_INDEX},
         FOREIGN KEY (user_id) REFERENCES app_users(username) ON DELETE CASCADE,
         FOREIGN KEY (thread_id) REFERENCES chat_threads(thread_id) ON DELETE SET NULL
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
@@ -452,6 +454,12 @@ async def _ensure_chat_run_lease_columns(cur):
         )
         if await cur.fetchone() is None:
             missing.append(f"ADD INDEX {_CHAT_RUN_RECOVERY_INDEX}")
+        await cur.execute(
+            "SELECT 1 FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = DATABASE() "
+            "AND TABLE_NAME = 'chat_runs' AND INDEX_NAME = 'idx_chat_run_retention'"
+        )
+        if await cur.fetchone() is None:
+            missing.append(f"ADD INDEX {_CHAT_RUN_RETENTION_INDEX}")
         if missing:
             await cur.execute("ALTER TABLE chat_runs " + ", ".join(missing))
     finally:
