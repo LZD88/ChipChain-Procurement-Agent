@@ -115,6 +115,9 @@
     <div class="sidebar-footer">
       <div class="account-avatar" aria-hidden="true">{{ username.slice(0, 1).toUpperCase() }}</div>
       <div class="account-copy"><strong>{{ username }}</strong><span>采购决策工作区</span></div>
+      <a class="settings-btn" href="#preferences" title="我的偏好" aria-label="打开我的偏好">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.86 2.86-.06-.06A1.7 1.7 0 0 0 15 19.4a1.7 1.7 0 0 0-1 .6 1.7 1.7 0 0 0-.4 1.1V21H9.56v-.09A1.7 1.7 0 0 0 8.4 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.86-2.86.06-.06A1.7 1.7 0 0 0 4 15a1.7 1.7 0 0 0-.6-1 1.7 1.7 0 0 0-1.1-.4H2.2V9.56h.09A1.7 1.7 0 0 0 4 8.4a1.7 1.7 0 0 0-.34-1.88l-.06-.06L6.46 3.6l.06.06A1.7 1.7 0 0 0 8.4 4a1.7 1.7 0 0 0 1-.6 1.7 1.7 0 0 0 .4-1.1V2.2h4.04v.09A1.7 1.7 0 0 0 15 4a1.7 1.7 0 0 0 1.88-.34l.06-.06 2.86 2.86-.06.06A1.7 1.7 0 0 0 19.4 8.4c.13.4.35.75.66 1 .3.26.7.4 1.1.4h.09v4.04h-.09A1.7 1.7 0 0 0 19.4 15Z"/></svg>
+      </a>
       <button class="logout-btn" type="button" :disabled="loggingOut" @click="$emit('logout')" :title="loggingOut ? '正在退出' : '退出登录'">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 5H5v14h5M14 8l4 4-4 4m4-4H9"/></svg>
       </button>
@@ -500,9 +503,12 @@ onBeforeUnmount(() => {
 .account-copy strong { overflow: hidden; color: var(--nav-text); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
 .account-copy span { color: var(--nav-muted); font-size: 9px; }
 .logout-btn { display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid transparent; border-radius: 8px; background: transparent; color: var(--nav-muted); cursor: pointer; }
+.settings-btn { display: grid; width: 30px; height: 30px; place-items: center; border: 1px solid transparent; border-radius: 8px; color: var(--nav-muted); text-decoration: none; }
+.settings-btn:hover { border-color: var(--nav-border); background: var(--nav-hover); color: var(--nav-accent); }
 .logout-btn:hover { border-color: var(--nav-border); background: var(--nav-hover); color: var(--nav-accent); }
 .logout-btn:disabled { cursor: wait; opacity: .5; }
 .logout-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+.settings-btn svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .dialog-backdrop { position: fixed; z-index: 100; inset: 0; display: grid; place-items: center; padding: 20px; background: rgba(15, 23, 42, .40); backdrop-filter: blur(3px); }
 .dialog-card { width: min(420px, 100%); display: grid; grid-template-columns: 46px 1fr; gap: 0 13px; padding: 24px; border: 1px solid var(--color-border); border-radius: 18px; background: var(--color-bg-secondary); box-shadow: 0 24px 70px rgba(15, 23, 42, .18); }
 .dialog-icon { display: grid; width: 46px; height: 46px; grid-row: 1 / 3; place-items: center; border-radius: 13px; background: var(--color-bg-tertiary); color: var(--color-primary); font-size: 21px; }
