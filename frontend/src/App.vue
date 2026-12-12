@@ -3,6 +3,7 @@
   <template v-else-if="user">
     <div v-if="error" class="account-error" role="alert">{{ error }} <button @click="error = ''" aria-label="关闭提示">×</button></div>
     <PromptReleases v-if="hash === '#prompt-releases'" />
+    <PreferencesPanel v-else-if="hash === '#preferences'" :user="user" />
     <ChatWorkspace v-else :key="user.username" :user="user" :logging-out="loggingOut" @logout="handleLogout" />
   </template>
   <AuthPage v-else :notice="error" @authenticated="handleAuthenticated" />
@@ -13,6 +14,7 @@ import { onMounted, onBeforeUnmount, ref, defineAsyncComponent } from 'vue'
 import AuthPage from './components/AuthPage.vue'
 const ChatWorkspace = defineAsyncComponent(() => import('./ChatWorkspace.vue'))
 const PromptReleases = defineAsyncComponent(() => import('./components/PromptReleases.vue'))
+const PreferencesPanel = defineAsyncComponent(() => import('./components/PreferencesPanel.vue'))
 import { currentUser, logout } from './api/auth.js'
 
 const checking = ref(true)

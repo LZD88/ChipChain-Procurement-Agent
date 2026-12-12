@@ -26,6 +26,7 @@ from api_view.runtime_preparation import RuntimePreparation
 from agent.lightweight_agent import create_lightweight_agent
 from agent.standard_quote import build_standard_quote_graph
 from agent.runtime_config import RuntimeConfig
+from agent.retention import RetentionMaintenance
 from api_view.observability import PREPARATION_SCHEDULE
 from agent.prompt_releases.repository import enabled as prompt_releases_enabled
 
@@ -65,6 +66,7 @@ class AgentLoader:
         self._lightweight_graph = None
         self._lightweight_versions = {}
         self._prompt_janitor = None
+        self._retention_maintenance: RetentionMaintenance | None = None
 
     async def initialize(self):
         """
@@ -89,6 +91,12 @@ class AgentLoader:
             self._preparation_runtime()
 
             self._initialized = True
+            if self._retention_maintenance is None:
+                try:
+                    self._retention_maintenance = RetentionMaintenance(mysql_storage)
+                    self._retention_maintenance.start()
+                except ValueError:
+                    logger.exception("保留策略配置无效，后台清理未启动")
             if prompt_releases_enabled() and self._prompt_janitor is None:
                 self._prompt_janitor = asyncio.create_task(self._cleanup_prompt_samples())
             # 4. 沙箱预热放到后台。OpenSandbox 变慢或暂时异常时，API 仍应先开始
@@ -231,6 +239,9 @@ class AgentLoader:
     async def shutdown(self) -> None:
         """应用关闭时清理所有沙箱和 MySQL 连接池。"""
         try:
+            if self._retention_maintenance is not None:
+                await self._retention_maintenance.close()
+                self._retention_maintenance = None
             if self._prompt_janitor is not None:
                 self._prompt_janitor.cancel()
                 await asyncio.gather(self._prompt_janitor, return_exceptions=True)

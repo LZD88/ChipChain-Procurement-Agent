@@ -1,5 +1,6 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 import pytest
@@ -28,6 +29,30 @@ async def test_concurrent_retries_create_only_one_run(prompt_db):
     assert run.status == "claimed"
     assert all(previous == run for previous, _ in claims)
     assert await repo.get("alice", request_id) == run
+
+
+@pytest.mark.asyncio
+async def test_terminal_retention_deletes_only_old_finished_runs(prompt_db):
+    await prompt_db.register_thread("retention-thread", "alice")
+    repository = ChatRunRepository(prompt_db)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    old_id, recent_id, active_id = uuid4(), uuid4(), uuid4()
+    old_token, recent_token, active_token = uuid4(), uuid4(), uuid4()
+    payload = {"message": "retention"}
+    for request_id, token in ((old_id, old_token), (recent_id, recent_token), (active_id, active_token)):
+        await repository.claim("alice", request_id, "chat", payload, lease_token=token, thread_id="retention-thread")
+        await repository.start("alice", request_id, "retention-thread", lease_token=token)
+    assert await repository.finish("alice", old_id, "success", lease_token=old_token)
+    assert await repository.finish("alice", recent_id, "failure", lease_token=recent_token)
+    async with prompt_db.cursor() as cur:
+        await cur.execute("UPDATE chat_runs SET updated_at=%s WHERE request_id=%s", (now - timedelta(days=31), str(old_id)))
+        await cur.execute("UPDATE chat_runs SET updated_at=%s WHERE request_id=%s", (now - timedelta(days=2), str(recent_id)))
+    assert await repository.purge_terminal(now=now, retention_days=30) == 1
+    async with prompt_db.cursor() as cur:
+        await cur.execute("SELECT request_id,status FROM chat_runs ORDER BY request_id")
+        remaining = {row["request_id"]: row["status"] for row in await cur.fetchall()}
+    assert remaining[str(recent_id)] == "failure"
+    assert remaining[str(active_id)] in {"claimed", "running"}
 
 
 @pytest.mark.asyncio

@@ -99,6 +99,8 @@ from api_view.api import diagnostics
 app.include_router(diagnostics.router, prefix="/api", tags=["请求诊断"])
 from api_view.api import quality_loop
 app.include_router(quality_loop.router, prefix="/api", tags=["反馈与质量管理"])
+from api_view.api import preferences
+app.include_router(preferences.router, prefix="/api", tags=["账号偏好"])
 
 
 # ============================================================

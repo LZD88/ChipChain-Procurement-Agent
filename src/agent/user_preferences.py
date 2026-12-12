@@ -70,6 +70,10 @@ class UserPreferencesRepository:
             )
             return await self._get(cur)
 
+    async def clear(self) -> None:
+        async with self.storage.cursor() as cur:
+            await cur.execute("DELETE FROM app_user_preferences WHERE user_id = %s", (self.user_id,))
+
 
 def create_preferences_tools(repository: UserPreferencesRepository) -> tuple[BaseTool, BaseTool]:
     async def get_user_preferences() -> dict[str, str]:
