@@ -17,7 +17,10 @@ def client(monkeypatch):
         return capability in grants[user]
     storage = SimpleNamespace(has_capability=has_capability)
     repo = SimpleNamespace(audit=AsyncMock(), state=AsyncMock(return_value={"stable":"builtin-v1","revision":1}),
-        transition=AsyncMock(return_value={"revision":2}), list_versions=AsyncMock(return_value=[]))
+        transition=AsyncMock(return_value={"revision":2}), list_versions=AsyncMock(return_value=[]),
+        observations=AsyncMock(return_value={"cohorts":{}}),
+        guard_state=AsyncMock(return_value={"releaseId":None,"consecutiveBreaches":0,"reasons":[],
+                                            "updatedAt":None}))
     monkeypatch.setattr(api, "mysql_storage", storage)
     monkeypatch.setattr(api, "PromptReleaseService", lambda _:repo)
     monkeypatch.setattr(api, "enabled", lambda:True)
@@ -96,3 +99,14 @@ def test_progress_database_failure_is_retryable(client, monkeypatch):
     monkeypatch.setattr(api, "EvaluationRepository", lambda _: evaluations)
     response = web.get('/api/prompt-releases/evaluations/run')
     assert response.status_code == 503 and response.headers['cache-control'] == 'no-store'
+
+
+def test_observations_include_server_owned_canary_guard_policy(client):
+    web, actor, repo = client
+    actor["name"] = "viewer"
+    response = web.get('/api/prompt-releases/observations')
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["canaryGuard"]["policy"]["policyVersion"] == "prompt-canary-guard-v1"
+    assert payload["canaryGuard"]["consecutiveBreaches"] == 0
+    repo.observations.assert_awaited_once_with(24)

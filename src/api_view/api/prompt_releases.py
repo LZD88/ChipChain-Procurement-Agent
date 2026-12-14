@@ -8,6 +8,7 @@ from agent.evaluation.repository import EvaluationRepository
 from agent.prompt_releases.bundles import bundle_diff, deployment_fingerprint
 from agent.prompt_releases.repository import ReleaseConflict, enabled
 from agent.prompt_releases.service import PromptReleaseService
+from agent.prompt_releases.canary_guard import CanaryGuardPolicy
 from api_view.auth import require_same_origin_request, require_user
 
 router = APIRouter(prefix="/prompt-releases", dependencies=[Depends(require_same_origin_request)])
@@ -118,8 +119,19 @@ async def gates(body: GateBody, response: Response, actor=Depends(require_user))
 @router.get("/observations")
 async def observations(response: Response, hours: int = Query(24, ge=1, le=720), actor=Depends(require_user)):
     repo = await authorize(actor)
+    try:
+        guard_policy = CanaryGuardPolicy.from_env()
+        policy = guard_policy.public()
+        effective_hours = guard_policy.window_hours
+    except ValueError:
+        policy = {"enabled": False, "configurationError": True}
+        effective_hours = hours
+    data = await execute(repo.observations(effective_hours))
+    guard = await execute(repo.guard_state())
+    if not data.get("releaseId") or guard["releaseId"] != data.get("releaseId"):
+        guard = {"releaseId": None, "consecutiveBreaches": 0, "reasons": [], "updatedAt": None}
     response.headers["Cache-Control"] = "no-store"
-    return await execute(repo.observations(hours))
+    return {**data, "canaryGuard": {**guard, "policy": policy}}
 
 
 @router.get("/evaluations/{run_id}")
