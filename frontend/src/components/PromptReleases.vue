@@ -52,12 +52,12 @@
               <details class="advanced"><summary>只邀请指定账号试用（可选）</summary><label>试用账号<input v-model="allowlist" placeholder="多个账号用英文逗号分隔" /></label><p class="hint small">只在这些账号中按上述比例选择用户，并非每个受邀账号都会命中。留空则面向所有用户。</p></details>
               <button class="primary" :disabled="!canTrial" @click="publish('canary')">{{ state.canary === selected ? '调整试用范围' : '开启小范围试用' }}</button><p class="hint small">{{ trialHint }}</p>
             </template>
-            <div v-if="state.canary" class="trial-observation"><strong>试用效果还需要多少样本？</strong><div v-for="arm in ['stable','canary']" :key="arm" class="sample-row"><span>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</span><b>{{ observations?.cohorts?.[arm]?.completedCount || 0 }} / 20 条</b></div><p class="hint small">{{ enoughSamples ? '两组都已达到最低样本数，可结合下方表现决定是否全面启用。' : '两组各需至少 20 条完整请求。现在可以回到聊天页继续使用，稍后再来查看。' }}</p></div>
-            <div v-if="capabilities.maintain" class="actions"><button v-if="state.canary" :disabled="busy || !state.enabled || !enoughSamples" @click="publish('promote')">全面启用试用版</button><button v-if="state.canary || state.previousStable" class="danger" :disabled="busy || !state.enabled" @click="publish('rollback')">恢复原有版本</button></div><p v-if="state.canary || state.previousStable" class="hint small">恢复后，新请求使用原有版本；正在执行或等待确认的任务仍按原规则完成。</p>
+            <div v-if="state.canary" class="trial-observation"><strong>试用效果还需要多少样本？</strong><div v-for="arm in ['stable','canary']" :key="arm" class="sample-row"><span>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</span><b>完成 {{ observations?.cohorts?.[arm]?.completedCount || 0 }} · 耗时 {{ observations?.cohorts?.[arm]?.durationSamples || 0 }} · 费用 {{ observations?.cohorts?.[arm]?.usageSamples || 0 }} / {{ guardMinimumSamples }}</b></div><p class="hint small">{{ enoughSamples ? '两组完成、耗时和费用样本都已达到要求，可结合下方表现决定是否全面启用。' : `两组都需至少 ${guardMinimumSamples} 条完成、耗时和费用样本。现在可以回到聊天页继续使用，稍后再来查看。` }}</p><p class="auto-guard" :class="{ warning: guardBreaching }"><strong>自动止损</strong>{{ autoGuardText }}</p></div>
+            <div v-if="capabilities.maintain" class="actions"><button v-if="state.canary" :disabled="busy || !state.enabled || guardConfigurationInvalid || !enoughSamples" @click="publish('promote')">全面启用试用版</button><button v-if="state.canary || state.previousStable" class="danger" :disabled="busy || !state.enabled" @click="publish('rollback')">恢复原有版本</button></div><p v-if="state.canary || state.previousStable" class="hint small">恢复后，新请求使用原有版本；正在执行或等待确认的任务仍按原规则完成。</p>
           </section>
         </div>
       </div>
-      <section class="panel"><h2>试用后的实际表现</h2><p class="hint">过去 24 小时。请求完成率表示是否正常结束，不代表回答准确率。</p><div class="table-scroll"><table><thead><tr><th>版本</th><th>完整请求</th><th>请求完成率</th><th>通常响应时间</th><th>较慢请求耗时</th></tr></thead><tbody><tr v-for="arm in ['stable','canary']" :key="arm"><td>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</td><td>{{ observations?.cohorts?.[arm]?.completedCount || 0 }} <small v-if="!observations?.cohorts?.[arm]?.sufficient">还需积累样本</small></td><td>{{ percent(observations?.cohorts?.[arm]?.successRate) }}</td><td>{{ seconds(observations?.cohorts?.[arm]?.p50Seconds) }}</td><td>{{ seconds(observations?.cohorts?.[arm]?.p95Seconds) }}</td></tr></tbody></table></div><p class="hint small">通常响应时间为 P50，较慢请求耗时为 P95；均不包含输入安全检查。</p><p v-for="item in observations?.pendingApprovals" :key="item.version" class="warning">{{ versionName(item.version) }}还有 {{ item.count }} 个会话等待确认，恢复时继续使用原有规则。</p></section>
+      <section class="panel"><h2>试用后的实际表现</h2><p class="hint">过去 {{ observations?.hours || 24 }} 小时。请求完成率表示是否正常结束，不代表回答准确率。</p><div class="table-scroll"><table><thead><tr><th>版本</th><th>完整请求</th><th>请求完成率</th><th>通常响应时间</th><th>较慢请求耗时</th></tr></thead><tbody><tr v-for="arm in ['stable','canary']" :key="arm"><td>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</td><td>{{ observations?.cohorts?.[arm]?.completedCount || 0 }} <small v-if="!observations?.cohorts?.[arm]?.sufficient">还需积累样本</small></td><td>{{ percent(observations?.cohorts?.[arm]?.successRate) }}</td><td>{{ seconds(observations?.cohorts?.[arm]?.p50Seconds) }}</td><td>{{ seconds(observations?.cohorts?.[arm]?.p95Seconds) }}</td></tr></tbody></table></div><p class="hint small">通常响应时间为 P50，较慢请求耗时为 P95；均不包含输入安全检查。</p><p v-for="item in observations?.pendingApprovals" :key="item.version" class="warning">{{ versionName(item.version) }}还有 {{ item.count }} 个会话等待确认，恢复时继续使用原有规则。</p></section>
       <section class="panel history-panel"><h2>最近的发布记录</h2><p v-if="!history.events?.length" class="hint">还没有发布操作。保存并测试一个新版本后，就可以开始试用。</p><ol><li v-for="event in history.events" :key="event.event_id"><strong>{{ eventName(event.action) }}</strong><span>{{ event.actor }} · {{ formatTime(event.created_at) }}</span></li></ol>
         <details class="advanced"><summary>高级详情：测试编号、版本信息与审计</summary><dl><dt>当前正式版编号</dt><dd>{{ state.stable }}</dd><dt>所选版本编号</dt><dd>{{ selected }}</dd></dl><label>正式版测试编号<input v-model="pairIds.stableRunId" @input="manualPairChanged" /></label><label>新版测试编号<input v-model="pairIds.candidateRunId" @input="manualPairChanged" /></label><button :disabled="busy || !hasPair" @click="retryProgress">读取指定测试进度</button><pre>{{ JSON.stringify({ state, gate, runs, history, observations }, null, 2) }}</pre></details>
       </section>
@@ -90,7 +90,28 @@ const pairRunning = computed(() => hasPair.value && !pairFinished.value)
 const gateExpired = computed(() => gate.value?.expiresAt && new Date(utc(gate.value.expiresAt)).getTime() <= Date.now())
 const matchingRuns = computed(() => runs.value.candidate?.promptVersion === selected.value && runs.value.stable?.promptVersion === state.value?.stable)
 const canTest = computed(() => capabilities.value.maintain && !busy.value && selected.value && selected.value !== state.value?.stable && !dirty.value && !isRevoked.value && !pairRunning.value)
-const enoughSamples = computed(() => ['stable', 'canary'].every(arm => observations.value?.cohorts?.[arm]?.sufficient))
+const guardConfigurationInvalid = computed(() => !!observations.value?.canaryGuard?.policy?.configurationError)
+const enoughSamples = computed(() => !guardConfigurationInvalid.value && observations.value?.hours === observations.value?.canaryGuard?.policy?.windowHours && ['stable', 'canary'].every(arm => {
+  const cohort = observations.value?.cohorts?.[arm]
+  return cohort?.completedCount >= guardMinimumSamples.value && cohort?.durationSamples >= guardMinimumSamples.value && cohort?.usageSamples >= guardMinimumSamples.value
+}))
+const guardMinimumSamples = computed(() => observations.value?.canaryGuard?.policy?.minSamples ?? 20)
+const guardReleaseMatches = computed(() => observations.value?.canaryGuard?.releaseId === observations.value?.releaseId)
+const guardBreaching = computed(() => guardConfigurationInvalid.value || (observations.value?.canaryGuard?.policy?.enabled && guardReleaseMatches.value && !!observations.value?.canaryGuard?.reasons?.length))
+const guardTelemetryReady = computed(() => ['stable','canary'].every(arm => {
+  const cohort = observations.value?.cohorts?.[arm]
+  return cohort?.completedCount >= guardMinimumSamples.value && cohort?.durationSamples >= guardMinimumSamples.value && cohort?.usageSamples >= guardMinimumSamples.value
+}))
+const autoGuardText = computed(() => {
+  const guard = observations.value?.canaryGuard
+  if (!guard || guard.policy?.configurationError) return '自动检查配置无效，请管理员检查环境变量。'
+  if (!guard.policy?.enabled) return '当前未启用自动检查。'
+  if (guard.releaseId !== observations.value?.releaseId) return '已切换试用版本，正在等待自动止损状态更新。'
+  if (!guardTelemetryReady.value) return '完成、耗时或费用样本不足，暂不判定自动止损。'
+  if (!guard.reasons?.length) return '成功率、P95、成本和人工反馈当前正常。连续劣化会自动恢复正式版。'
+  const labels = { success_rate_drop: '成功率下降', p95_regression: 'P95 变慢', cost_regression: '单次成本升高', negative_feedback: '人工负反馈增加' }
+  return `${guard.reasons.map(reason => labels[reason] || reason).join('、')}；已连续 ${guard.consecutiveBreaches || 0} / ${guard.policy?.consecutiveBreaches || 3} 次，达到阈值后自动恢复正式版。`
+})
 const canTrial = computed(() => capabilities.value.maintain && !busy.value && state.value?.enabled && gate.value?.passed && !gateExpired.value && gate.value.candidateVersion === selected.value && matchingRuns.value && !dirty.value && !isRevoked.value && (!state.value.canary || state.value.canary === selected.value))
 const statusText = computed(() => ({ STABLE: '正式版正常使用', CANARY: '正在小范围试用', PROMOTED: '新版已全面启用', ROLLED_BACK: '已恢复原有版本' }[state.value?.status] || '等待设置'))
 const testHint = computed(() => dirty.value ? '有未保存的改动，请先保存新版本。' : isRevoked.value ? '已停止使用的版本需要修改并保存为新版本，才能重新试用。' : selected.value === state.value?.stable ? '当前选择的是正式版本，请先在左侧保存一个有改动的新版本。' : pairRunning.value ? '系统会分别测试两个版本，通常需要几分钟。无需填写任何测试编号。' : '每组测试会实际调用模型，完成后在这里查看结论。')
@@ -187,4 +208,5 @@ onBeforeUnmount(() => { disposed = true; selectionEpoch++; progressEpoch++; clea
 @media(max-width:1000px){.columns{grid-template-columns:minmax(0,1fr)}.release-breadcrumb{display:none}.summary{gap:12px}.summary article{padding:20px}.summary strong{font-size:20px}.steps a{gap:8px;padding-inline:8px;font-size:14px}}
 @media(max-width:600px){.release-page{padding-top:18px}.release-header{gap:12px;padding-bottom:16px}.release-page .back-link{padding-inline:12px;font-size:14px;gap:7px}.release-page .refresh-button{padding-inline:12px;font-size:14px}.hero{align-items:stretch;flex-direction:column;gap:20px;padding:24px 0}.hero h1{font-size:27px}.release-page .help-button{width:100%;min-width:0;padding:13px 16px}.summary{grid-template-columns:minmax(0,1fr)}.summary article{gap:5px}.steps{grid-template-columns:minmax(0,1fr);gap:0}.steps a{padding:9px 12px}.panel{padding:22px 18px}.panel h2{font-size:19px}.history-panel li{flex-direction:column;gap:3px}}
 @media(prefers-reduced-motion:reduce){.release-page button,.help-button svg{transition:none}}
+.auto-guard{margin:14px 0 0;padding:11px 13px;border:1px solid #c9ded6;border-radius:8px;background:#edf7f2;color:#315e4e;font-size:13px;line-height:1.75}.auto-guard strong{margin-right:8px;color:#17654f}.auto-guard.warning{border-color:#ecd2ad;background:#fff5e5;color:#875226}
 </style>
