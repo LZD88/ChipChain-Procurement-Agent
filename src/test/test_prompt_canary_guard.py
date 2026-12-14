@@ -1,0 +1,187 @@
+from datetime import datetime, timezone
+from uuid import uuid4
+
+import pytest
+
+from agent.prompt_releases.bundles import builtin_bundle, canonical
+from agent.prompt_releases.canary_guard import CanaryGuardMaintenance, CanaryGuardPolicy
+from agent.prompt_releases.repository import PromptRepository
+from agent.prompt_releases.service import PromptReleaseService
+from test_prompt_repository_mysql import prompt_db
+
+
+def policy(**changes):
+    values = dict(enabled=True, interval_seconds=0, window_hours=24, min_samples=20,
+                  consecutive_breaches=2, success_drop=.05, p95_ratio=1.3,
+                  p95_extra_seconds=1, cost_ratio=1.5, min_negative_feedback=3)
+    values.update(changes)
+    return CanaryGuardPolicy(**values)
+
+
+async def activate_canary(storage):
+    repository = PromptRepository(storage)
+    await repository.initialize("alice")
+    candidate = await repository.create_version(
+        {**builtin_bundle().roles, "lightweight": "候选版本"}, "alice", "自动止损测试"
+    )
+    async with storage.cursor(transaction=True) as cur:
+        state = await repository.state(cur=cur, lock=True)
+        state.update(canary=candidate.version, releaseId=str(uuid4()), percentage=10,
+                     status="CANARY", activatedAt=datetime.now(timezone.utc).replace(tzinfo=None).isoformat())
+        await cur.execute("UPDATE prompt_release_state SET revision=revision+1,state_json=%s WHERE environment='local'",
+                          (canonical(state),))
+    return repository, candidate.version, (await repository.state())["releaseId"]
+
+
+async def add_samples(storage, release_id, cohort, *, successes, durations, costs, feedback=0):
+    request_ids = []
+    async with storage.cursor(transaction=True) as cur:
+        for index in range(len(durations)):
+            request_id = str(uuid4())
+            request_ids.append(request_id)
+            status = "success" if index < successes else "failure"
+            sample = {"durationSeconds": durations[index], "usageState": "complete",
+                      "accountingVersion": "invocation-v2", "accountingScope": "agent-only",
+                      "inputTokens": 10, "outputTokens": 5, "estimatedCostUsd": costs[index]}
+            await cur.execute("""
+                INSERT INTO prompt_request_samples(request_id,thread_id,version,release_id,revision,cohort,route,status,sample_json)
+                VALUES(%s,%s,%s,%s,1,%s,'lightweight',%s,%s)
+                """, (request_id, f"thread-{request_id}", "builtin-v1", release_id, cohort, status, canonical(sample)))
+        for request_id in request_ids[:feedback]:
+            await cur.execute("""
+                INSERT INTO answer_feedback(feedback_id,request_id,owner_user_id,thread_id,category,note,question,answer)
+                VALUES(%s,%s,'alice',%s,'incorrect','测试','问题','回答')
+                """, (str(uuid4()), request_id, f"thread-{request_id}"))
+
+
+async def add_unmetered_samples(storage, release_id, cohort, count=20):
+    async with storage.cursor(transaction=True) as cur:
+        for _ in range(count):
+            request_id = str(uuid4())
+            await cur.execute("""
+                INSERT INTO prompt_request_samples(request_id,thread_id,version,release_id,revision,cohort,route,status,sample_json)
+                VALUES(%s,%s,'builtin-v1',%s,1,%s,'lightweight','success',%s)
+                """, (request_id, f"thread-{request_id}", release_id, cohort,
+                      canonical({"usageState": "unavailable"})))
+
+
+@pytest.mark.asyncio
+async def test_canary_guard_rolls_back_after_consecutive_threshold(prompt_db):
+    repository, candidate, release_id = await activate_canary(prompt_db)
+    await add_samples(prompt_db, release_id, "stable", successes=20, durations=[1] * 20,
+                      costs=[.01] * 20)
+    await add_samples(prompt_db, release_id, "canary", successes=12, durations=[10] * 20,
+                      costs=[.05] * 20, feedback=3)
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=PromptReleaseService(prompt_db))
+
+    first = await guard.check_once()
+    assert first["outcome"] == "pending"
+    assert first["consecutiveBreaches"] == 1
+    assert set(first["reasons"]) == {"success_rate_drop", "p95_regression", "cost_regression", "negative_feedback"}
+
+    second = await guard.check_once()
+    assert second["outcome"] == "rollback"
+    state = await repository.state()
+    assert state["canary"] is None
+    assert state["status"] == "ROLLED_BACK"
+    assert candidate in state["revoked"]
+    events = await repository.history("events")
+    assert events[0]["actor"] == "system-canary-guard"
+    assert events[0]["action"] == "rollback"
+
+
+@pytest.mark.asyncio
+async def test_insufficient_or_healthy_samples_do_not_accumulate_breaches(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    await add_samples(prompt_db, release_id, "stable", successes=10, durations=[1] * 10, costs=[.01] * 10)
+    await add_samples(prompt_db, release_id, "canary", successes=10, durations=[1] * 10, costs=[.01] * 10)
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=PromptReleaseService(prompt_db))
+    await repository.record_canary_guard(release_id, evaluated=True, reasons=["success_rate_drop"])
+    assert (await guard.check_once())["outcome"] == "insufficient"
+    assert (await repository.guard_state())["consecutiveBreaches"] == 0
+
+    await add_samples(prompt_db, release_id, "stable", successes=10, durations=[1] * 10, costs=[.01] * 10)
+    await add_samples(prompt_db, release_id, "canary", successes=10, durations=[1] * 10, costs=[.01] * 10)
+    healthy = await guard.check_once()
+    assert healthy["outcome"] == "healthy"
+    assert healthy["consecutiveBreaches"] == 0
+    assert (await repository.state())["canary"] is not None
+
+
+@pytest.mark.asyncio
+async def test_low_timing_or_usage_coverage_is_reported_as_insufficient(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    await add_unmetered_samples(prompt_db, release_id, "stable")
+    await add_unmetered_samples(prompt_db, release_id, "canary")
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=PromptReleaseService(prompt_db))
+    result = await guard.check_once()
+    assert result["outcome"] == "insufficient"
+    assert "p95_regression" not in result["reasons"]
+    assert "cost_regression" not in result["reasons"]
+    assert (await repository.state())["canary"] is not None
+
+
+@pytest.mark.asyncio
+async def test_feedback_gate_counts_only_canonical_negative_categories(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    await add_samples(prompt_db, release_id, "stable", successes=20, durations=[1] * 20,
+                      costs=[.01] * 20)
+    await add_samples(prompt_db, release_id, "canary", successes=20, durations=[1] * 20,
+                      costs=[.01] * 20, feedback=3)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("UPDATE answer_feedback SET category='positive_unrecognized'")
+    counts = await repository.feedback_counts(release_id)
+    assert counts.get("canary", 0) == 0
+
+
+@pytest.mark.asyncio
+async def test_feedback_gate_counts_distinct_requests_not_feedback_rows(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    await add_samples(prompt_db, release_id, "canary", successes=20, durations=[1] * 20,
+                      costs=[.01] * 20, feedback=1)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""
+            SELECT s.request_id
+            FROM prompt_request_samples s
+            JOIN answer_feedback f ON f.request_id=s.request_id
+            WHERE s.cohort='canary'
+            LIMIT 1
+        """)
+        request_id = (await cur.fetchone())["request_id"]
+        for owner in ("bob", "carol"):
+            await cur.execute("""
+                INSERT INTO answer_feedback(feedback_id,request_id,owner_user_id,thread_id,category,note,question,answer)
+                VALUES(%s,%s,%s,%s,'unhelpful','测试','问题','回答')
+                """, (str(uuid4()), request_id, owner, f"thread-{request_id}"))
+    counts = await repository.feedback_counts(release_id)
+    assert counts.get("canary", 0) == 1
+
+
+def test_guard_policy_rejects_unsafe_values(monkeypatch):
+    monkeypatch.setenv("PROMPT_CANARY_GUARD_MIN_SAMPLES", "19")
+    with pytest.raises(ValueError, match="MIN_SAMPLES"):
+        CanaryGuardPolicy.from_env()
+
+
+@pytest.mark.asyncio
+async def test_disabling_guard_clears_persisted_breaches(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    await repository.record_canary_guard(release_id, evaluated=True, reasons=["success_rate_drop"])
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(enabled=False), service=PromptReleaseService(prompt_db))
+    assert await guard.check_once() == {"outcome": "disabled"}
+    state = await repository.guard_state()
+    assert state["releaseId"] is None
+    assert state["consecutiveBreaches"] == 0
+    assert state["reasons"] == []
+
+
+@pytest.mark.asyncio
+async def test_guard_persists_count_and_debounces_multiple_instances(prompt_db):
+    repository, _candidate, release_id = await activate_canary(prompt_db)
+    assert await repository.record_canary_guard(
+        release_id, evaluated=True, reasons=["success_rate_drop"], min_interval_seconds=60
+    ) == 1
+    assert await repository.record_canary_guard(
+        release_id, evaluated=True, reasons=["success_rate_drop"], min_interval_seconds=60
+    ) == 1
+    assert (await repository.guard_state())["consecutiveBreaches"] == 1

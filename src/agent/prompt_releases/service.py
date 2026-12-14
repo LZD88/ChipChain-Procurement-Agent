@@ -90,6 +90,13 @@ class PromptReleaseService(PromptRepository):
     async def transition(self, action, actor, *, expected_revision, idempotency_key, **parameters):
         if action not in {"canary", "promote", "rollback"}:
             raise ValueError("不支持的发布操作")
+        promotion_policy = None
+        if action == "promote":
+            from .canary_guard import CanaryGuardPolicy
+            try:
+                promotion_policy = CanaryGuardPolicy.from_env()
+            except ValueError as error:
+                raise ReleaseConflict(f"自动止损配置无效：{error}") from error
         if not idempotency_key or len(idempotency_key) > 128:
             raise ValueError("需要有效幂等键")
         request_hash = digest([actor, action, expected_revision, parameters])
@@ -122,9 +129,16 @@ class PromptReleaseService(PromptRepository):
                 if not state.get("canary"):
                     raise ReleaseConflict("当前没有试用版本")
                 await self.validate_gate(state["gateId"], state, cur=cur)
-                observations = await self.observations(release_id=state["releaseId"])
-                if any(not observations["cohorts"][a]["sufficient"] for a in ("stable", "canary")):
-                    raise ReleaseConflict("过去 24 小时稳定版和试用版各需至少 20 个完整有效请求")
+                minimum = promotion_policy.min_samples
+                observations = await self.observations(
+                    hours=promotion_policy.window_hours, release_id=state["releaseId"]
+                )
+                if any(
+                    observations["cohorts"][arm][field] < minimum
+                    for arm in ("stable", "canary")
+                    for field in ("completedCount", "durationSamples", "usageSamples")
+                ):
+                    raise ReleaseConflict(f"过去 {promotion_policy.window_hours} 小时稳定版和试用版各需至少 {minimum} 个完成、耗时和费用样本")
                 state.update(previousStable=state["stable"], stable=state["canary"], canary=None, percentage=0, status="PROMOTED")
             else:
                 revoked = state.get("canary") or (state["stable"] if state.get("previousStable") else None)
@@ -140,5 +154,12 @@ class PromptReleaseService(PromptRepository):
                 (state["revision"], canonical(state), self.environment))
             await cur.execute("INSERT INTO prompt_release_events(event_id,environment,revision,action,actor,idempotency_key,request_fingerprint,event_json) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)",
                 (str(uuid4()), self.environment, state["revision"], action, actor, idempotency_key, request_hash, canonical(event)))
+            if action in {"promote", "rollback"}:
+                await cur.execute("""
+                    UPDATE prompt_canary_guard_state
+                    SET release_id=NULL,consecutive_breaches=0,reasons_json='[]',
+                        last_evaluated_at=NULL,updated_at=UTC_TIMESTAMP(6)
+                    WHERE environment=%s
+                    """, (self.environment,))
             await self.audit(actor, action.upper(), "SUCCESS", {"revision": state["revision"], **parameters}, cur=cur)
             return state

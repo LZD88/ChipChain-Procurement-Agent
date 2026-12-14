@@ -43,7 +43,7 @@ async def complete_synthetic_pair(storage, pair):
 
 
 @pytest.mark.asyncio
-async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db):
+async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db, monkeypatch):
     service = PromptReleaseService(prompt_db)
     await service.initialize("alice")
     v2 = await service.create_version({**builtin_bundle().roles, "lightweight": builtin_bundle().roles["lightweight"] + "\n优先给出结论。"}, "alice", "测试版本")
@@ -80,7 +80,17 @@ async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db):
             await prompt_db.register_thread(thread, user)
             admitted = await service.admit(thread, user, "lightweight")
             assert admitted["cohort"] == ("canary" if expected else "stable")
-            await service.finalize(admitted, "success", {"durationSeconds": 1})
+            await service.finalize(admitted, "success", {
+                "durationSeconds": 1, "usageState": "complete", "accountingVersion": "invocation-v2",
+                "accountingScope": "agent-only", "inputTokens": 1, "outputTokens": 1, "estimatedCostUsd": .001,
+            })
+    monkeypatch.setenv("PROMPT_CANARY_GUARD_MIN_SAMPLES", "21")
+    with pytest.raises(ReleaseConflict, match="21"):
+        await service.transition("promote", "alice", expected_revision=2, idempotency_key="configured-minimum")
+    monkeypatch.setenv("PROMPT_CANARY_GUARD_MIN_SAMPLES", "19")
+    with pytest.raises(ReleaseConflict, match="自动止损配置无效"):
+        await service.transition("promote", "alice", expected_revision=2, idempotency_key="invalid-guard-config")
+    monkeypatch.delenv("PROMPT_CANARY_GUARD_MIN_SAMPLES")
     pending_thread, pending_user = str(uuid4()), chosen[True][20]
     await prompt_db.register_thread(pending_thread, pending_user)
     pending = await service.admit(pending_thread, pending_user, "sandbox")

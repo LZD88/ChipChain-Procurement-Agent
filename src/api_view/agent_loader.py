@@ -29,6 +29,7 @@ from agent.runtime_config import RuntimeConfig
 from agent.retention import RetentionMaintenance
 from api_view.observability import PREPARATION_SCHEDULE
 from agent.prompt_releases.repository import enabled as prompt_releases_enabled
+from agent.prompt_releases.canary_guard import CanaryGuardMaintenance
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +67,7 @@ class AgentLoader:
         self._lightweight_graph = None
         self._lightweight_versions = {}
         self._prompt_janitor = None
+        self._canary_guard: CanaryGuardMaintenance | None = None
         self._retention_maintenance: RetentionMaintenance | None = None
 
     async def initialize(self):
@@ -99,6 +101,12 @@ class AgentLoader:
                     logger.exception("保留策略配置无效，后台清理未启动")
             if prompt_releases_enabled() and self._prompt_janitor is None:
                 self._prompt_janitor = asyncio.create_task(self._cleanup_prompt_samples())
+            if prompt_releases_enabled() and self._canary_guard is None:
+                try:
+                    self._canary_guard = CanaryGuardMaintenance(mysql_storage)
+                    self._canary_guard.start()
+                except ValueError:
+                    logger.exception("提示词试用自动止损配置无效，后台检查未启动")
             # 4. 沙箱预热放到后台。OpenSandbox 变慢或暂时异常时，API 仍应先开始
             # 监听并返回健康状态，不能让整个聊天页面卡在连接阶段。
             if self._prewarm_task is None or self._prewarm_task.done():
@@ -242,6 +250,9 @@ class AgentLoader:
             if self._retention_maintenance is not None:
                 await self._retention_maintenance.close()
                 self._retention_maintenance = None
+            if self._canary_guard is not None:
+                await self._canary_guard.close()
+                self._canary_guard = None
             if self._prompt_janitor is not None:
                 self._prompt_janitor.cancel()
                 await asyncio.gather(self._prompt_janitor, return_exceptions=True)

@@ -46,6 +46,12 @@ DDL = {
         action VARCHAR(40) NOT NULL, outcome VARCHAR(24) NOT NULL, metadata_json JSON NOT NULL,
         created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
     ) ENGINE=InnoDB""",
+    "prompt_canary_guard_state": """CREATE TABLE IF NOT EXISTS prompt_canary_guard_state (
+        environment VARCHAR(32) PRIMARY KEY, release_id CHAR(36) NULL,
+        consecutive_breaches INT NOT NULL DEFAULT 0, reasons_json JSON NOT NULL,
+        last_evaluated_at DATETIME(6) NULL,
+        updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)
+    ) ENGINE=InnoDB""",
 }
 
 

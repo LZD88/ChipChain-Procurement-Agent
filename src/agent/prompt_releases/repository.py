@@ -210,6 +210,62 @@ class PromptRepository:
                 "versions": {version: summarize([r for r in rows if r["version"] == version]) for version in sorted({r["version"] for r in rows if r["version"]})},
                 "pendingApprovals": pending, "retentionDays": 30, "timingScope": "stream_excluding_input_guard"}
 
+    async def feedback_counts(self, release_id, *, hours=24):
+        since = now() - timedelta(hours=hours)
+        async with self.storage.cursor() as cur:
+            await cur.execute("""
+                SELECT s.cohort,COUNT(DISTINCT s.request_id) AS count
+                FROM prompt_request_samples s
+                JOIN answer_feedback f ON f.request_id=s.request_id
+                WHERE s.release_id <=> %s AND f.created_at>=%s
+                  AND f.category IN ('incorrect','missing_conditions','evidence_mismatch','unhelpful')
+                GROUP BY s.cohort
+                """, (release_id, since))
+            return {row["cohort"]: int(row["count"]) for row in await cur.fetchall()}
+
+    async def guard_state(self):
+        async with self.storage.cursor() as cur:
+            await cur.execute("SELECT * FROM prompt_canary_guard_state WHERE environment=%s", (self.environment,))
+            row = await cur.fetchone()
+        return ({"releaseId": row["release_id"], "consecutiveBreaches": row["consecutive_breaches"],
+                 "reasons": decode(row["reasons_json"]), "updatedAt": row["updated_at"]} if row else
+                {"releaseId": None, "consecutiveBreaches": 0, "reasons": [], "updatedAt": None})
+
+    async def reset_canary_guard(self):
+        async with self.storage.cursor(transaction=True) as cur:
+            await cur.execute("""
+                UPDATE prompt_canary_guard_state
+                SET release_id=NULL,consecutive_breaches=0,reasons_json='[]',
+                    last_evaluated_at=NULL,updated_at=UTC_TIMESTAMP(6)
+                WHERE environment=%s AND (release_id IS NOT NULL OR consecutive_breaches<>0
+                    OR reasons_json<>'[]' OR last_evaluated_at IS NOT NULL)
+                """, (self.environment,))
+
+    async def record_canary_guard(self, release_id, *, evaluated, reasons, min_interval_seconds=0):
+        async with self.storage.cursor(transaction=True) as cur:
+            await cur.execute("SELECT release_id,consecutive_breaches,reasons_json,last_evaluated_at FROM prompt_canary_guard_state WHERE environment=%s FOR UPDATE", (self.environment,))
+            row = await cur.fetchone()
+            same_release = row is not None and row["release_id"] == release_id
+            current = now()
+            if same_release and row["last_evaluated_at"] and min_interval_seconds:
+                if (current - row["last_evaluated_at"]).total_seconds() < min_interval_seconds * .8:
+                    return int(row["consecutive_breaches"])
+            count = int(row["consecutive_breaches"]) if same_release else 0
+            stored = decode(row["reasons_json"]) if same_release else []
+            if evaluated:
+                count = count + 1 if reasons else 0
+                stored = list(reasons) if reasons else []
+            else:
+                count = 0
+                stored = []
+            await cur.execute("""
+                INSERT INTO prompt_canary_guard_state(environment,release_id,consecutive_breaches,reasons_json,last_evaluated_at)
+                VALUES(%s,%s,%s,%s,%s)
+                ON DUPLICATE KEY UPDATE release_id=VALUES(release_id),consecutive_breaches=VALUES(consecutive_breaches),
+                    reasons_json=VALUES(reasons_json),last_evaluated_at=VALUES(last_evaluated_at),updated_at=UTC_TIMESTAMP(6)
+                """, (self.environment, release_id, count, canonical(stored), current))
+            return count
+
     async def cleanup(self):
         async with self.storage.cursor(transaction=True) as cur:
             await cur.execute("UPDATE prompt_request_samples SET status='abandoned',finished_at=UTC_TIMESTAMP(6) WHERE status='admitted' AND created_at<%s", (now() - timedelta(hours=6),))
