@@ -116,15 +116,13 @@ class CanaryGuardMaintenance:
                     and stable["p95Seconds"] is not None and canary["p95Seconds"] is not None
                     and canary["p95Seconds"] > stable["p95Seconds"] * self.policy.p95_ratio + self.policy.p95_extra_seconds):
                 reasons.append("p95_regression")
-            stable_cost = (stable["estimatedCostUsd"] / stable["completedCount"]
-                           if stable["estimatedCostUsd"] is not None and stable["completedCount"] else None)
-            canary_cost = (canary["estimatedCostUsd"] / canary["completedCount"]
-                           if canary["estimatedCostUsd"] is not None and canary["completedCount"] else None)
-            if (stable.get("usageSamples", 0) >= self.policy.min_samples
-                    and canary.get("usageSamples", 0) >= self.policy.min_samples
-                    and stable_cost is not None and canary_cost is not None
-                    and stable_cost > 0 and canary_cost > stable_cost * self.policy.cost_ratio):
-                reasons.append("cost_regression")
+            # summarize() only prices complete usage, and returns None if any price is missing.
+            if (stable["estimatedCostUsd"] is not None and canary["estimatedCostUsd"] is not None
+                    and stable["accountingScopes"] == canary["accountingScopes"]):
+                stable_cost = stable["estimatedCostUsd"] / stable["usageSamples"]
+                canary_cost = canary["estimatedCostUsd"] / canary["usageSamples"]
+                if stable_cost > 0 and canary_cost > stable_cost * self.policy.cost_ratio:
+                    reasons.append("cost_regression")
             if feedback.get("canary", 0) >= self.policy.min_negative_feedback:
                 reasons.append("negative_feedback")
         return {

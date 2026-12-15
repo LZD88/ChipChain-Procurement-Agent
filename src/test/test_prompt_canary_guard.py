@@ -91,6 +91,23 @@ async def test_canary_guard_rolls_back_after_consecutive_threshold(prompt_db):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stable_n,canary_n,price,breach", [
+    (20, 40, .01, False),  # Equal unit costs, different telemetry coverage.
+    (40, 20, .02, True),   # Double cost must still trigger a warning.
+    (40, 20, None, False), # Unknown prices must not be treated as zero.
+])
+async def test_cost_comparison_uses_only_metered_requests(prompt_db, stable_n, canary_n, price, breach):
+    _, _, release_id = await activate_canary(prompt_db)
+    for cohort, n, unit_cost in (("stable", stable_n, .01), ("canary", canary_n, price)):
+        await add_samples(prompt_db, release_id, cohort, successes=n, durations=[1] * n,
+                          costs=[unit_cost] * n)
+        await add_unmetered_samples(prompt_db, release_id, cohort, count=40 - n)
+    report = await CanaryGuardMaintenance(prompt_db, policy=policy()).inspect()
+    assert report["evaluated"]
+    assert ("cost_regression" in report["reasons"]) is breach
+
+
+@pytest.mark.asyncio
 async def test_insufficient_or_healthy_samples_do_not_accumulate_breaches(prompt_db):
     repository, _candidate, release_id = await activate_canary(prompt_db)
     await add_samples(prompt_db, release_id, "stable", successes=10, durations=[1] * 10, costs=[.01] * 10)
