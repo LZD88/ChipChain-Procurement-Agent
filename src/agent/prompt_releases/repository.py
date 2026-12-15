@@ -252,12 +252,10 @@ class PromptRepository:
                     return int(row["consecutive_breaches"])
             count = int(row["consecutive_breaches"]) if same_release else 0
             stored = decode(row["reasons_json"]) if same_release else []
+            # A gap in telemetry is not a healthy evaluation of this release.
             if evaluated:
                 count = count + 1 if reasons else 0
                 stored = list(reasons) if reasons else []
-            else:
-                count = 0
-                stored = []
             await cur.execute("""
                 INSERT INTO prompt_canary_guard_state(environment,release_id,consecutive_breaches,reasons_json,last_evaluated_at)
                 VALUES(%s,%s,%s,%s,%s)

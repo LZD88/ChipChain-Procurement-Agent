@@ -108,20 +108,23 @@ async def test_cost_comparison_uses_only_metered_requests(prompt_db, stable_n, c
 
 
 @pytest.mark.asyncio
-async def test_insufficient_or_healthy_samples_do_not_accumulate_breaches(prompt_db):
+async def test_insufficient_samples_preserve_breaches_until_healthy(prompt_db):
     repository, _candidate, release_id = await activate_canary(prompt_db)
     await add_samples(prompt_db, release_id, "stable", successes=10, durations=[1] * 10, costs=[.01] * 10)
     await add_samples(prompt_db, release_id, "canary", successes=10, durations=[1] * 10, costs=[.01] * 10)
     guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=PromptReleaseService(prompt_db))
     await repository.record_canary_guard(release_id, evaluated=True, reasons=["success_rate_drop"])
-    assert (await guard.check_once())["outcome"] == "insufficient"
-    assert (await repository.guard_state())["consecutiveBreaches"] == 0
+    waiting = await guard.check_once()
+    assert waiting["outcome"] == "insufficient"
+    assert waiting["consecutiveBreaches"] == 1
+    assert (await repository.guard_state())["reasons"] == ["success_rate_drop"]
 
     await add_samples(prompt_db, release_id, "stable", successes=10, durations=[1] * 10, costs=[.01] * 10)
     await add_samples(prompt_db, release_id, "canary", successes=10, durations=[1] * 10, costs=[.01] * 10)
     healthy = await guard.check_once()
     assert healthy["outcome"] == "healthy"
     assert healthy["consecutiveBreaches"] == 0
+    assert (await repository.guard_state())["reasons"] == []
     assert (await repository.state())["canary"] is not None
 
 
@@ -202,3 +205,7 @@ async def test_guard_persists_count_and_debounces_multiple_instances(prompt_db):
         release_id, evaluated=True, reasons=["success_rate_drop"], min_interval_seconds=60
     ) == 1
     assert (await repository.guard_state())["consecutiveBreaches"] == 1
+    assert await repository.record_canary_guard(
+        str(uuid4()), evaluated=False, reasons=[], min_interval_seconds=60
+    ) == 0
+    assert (await repository.guard_state())["reasons"] == []
