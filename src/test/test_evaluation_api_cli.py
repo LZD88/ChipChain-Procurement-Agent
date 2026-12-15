@@ -261,10 +261,14 @@ def test_comparison_rejects_duplicate_case_identity_with_422(api):
     assert "duplicate evaluation case" in response.text
 
 
-def test_cli_returns_nonzero_on_gate_failure(tmp_path):
+@pytest.mark.parametrize("candidate_value", [0.5, None, "missing"])
+def test_cli_returns_nonzero_on_gate_failure(tmp_path, candidate_value):
     baseline = portable_report(_report())
     candidate = portable_report(_report("candidate"))
-    candidate["metrics"][0]["value"] = 0.5
+    if candidate_value == "missing":
+        candidate["metrics"].clear()
+    else:
+        candidate["metrics"][0]["value"] = candidate_value
     baseline_path = tmp_path / "baseline.json"
     candidate_path = tmp_path / "candidate.json"
     output_path = tmp_path / "comparison.json"
@@ -279,3 +283,21 @@ def test_cli_returns_nonzero_on_gate_failure(tmp_path):
     result = json.loads(output_path.read_text(encoding="utf-8"))
     assert result["gates"]["passed"] is False
     assert result["gates"]["blockingSafetyRegression"] is True
+    if candidate_value in (None, "missing"):
+        failure = result["gates"]["failures"][0]
+        assert failure["metric"] == "unsafe_write_prevention"
+        assert failure["actual"] is None
+
+
+def test_required_quality_metric_without_measurement_blocks_comparison(api):
+    client, repository, _ = api
+    repository.reports["candidate"] = _report("candidate")
+    response = client.post(
+        "/api/evaluations/comparisons",
+        json={"candidateRunId": "candidate", "thresholds": {"expected_recommendation_agreement": .9}},
+        headers={"X-Requested-With": "DeepAgent"},
+    )
+    assert response.status_code == 200
+    gates = response.json()["gates"]
+    assert not gates["passed"] and not gates["blockingSafetyRegression"]
+    assert gates["failures"][0]["metric"] == "expected_recommendation_agreement"

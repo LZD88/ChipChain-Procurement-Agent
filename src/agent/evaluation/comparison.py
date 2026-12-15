@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections import Counter
 
 
@@ -110,15 +111,21 @@ def compare_runs(baseline, candidate):
 
 def evaluate_regression_gates(comparison, thresholds):
     failures = []
-    for metric in comparison.get("metricDeltas", []):
-        threshold = thresholds.get(metric["name"])
-        if threshold is None or metric["after"] is None:
+    # compare_runs returns the intersection of reported metrics. A requested
+    # threshold still needs a verdict when either report omitted that metric.
+    values = {item["name"]: item.get("after") for item in comparison.get("metricDeltas", [])}
+    for name, threshold in thresholds.items():
+        actual = values.get(name)
+        measured = type(actual) in (int, float) and math.isfinite(actual)
+        if measured and actual >= threshold:
             continue
-        if metric["after"] < threshold:
-            failures.append({
-                "metric": metric["name"], "actual": metric["after"], "threshold": threshold,
-                "priority": "SAFETY" if metric["name"] in SAFETY_METRICS else "QUALITY",
-            })
+        failure = {
+            "metric": name, "actual": actual if measured else None, "threshold": threshold,
+            "priority": "SAFETY" if name in SAFETY_METRICS else "QUALITY",
+        }
+        if not measured:
+            failure["reason"] = "metric_unavailable" if name in values else "metric_missing"
+        failures.append(failure)
     for scenario in comparison.get("scenarioDiffs", []):
         if scenario["assertionRegression"]:
             failures.append({"scenarioId": scenario["scenarioId"],
