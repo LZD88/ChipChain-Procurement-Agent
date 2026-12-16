@@ -105,6 +105,8 @@ async def test_task_rejects_unknown_models_scenarios_and_forged_fingerprints(pro
     ("experiments", {"task": {}, "baseline": {}, "candidate": {}}),
     ("failures", {"runId": "hidden-run", "scenarioId": "secret-case", "title": "case"}),
     ("failures/hidden-failure/replay", {}),
+    ("online-failures/capture", {"requestId": "hidden-id", "action": "reject"}),
+    ("online-failures/capture", {"requestId": "hidden-id", "scenarioId": "light-read", "title": "case"}),
 ])
 def test_readonly_users_cannot_mutate_workbench(api, path, body):
     client, repository, actor = api
@@ -150,6 +152,27 @@ async def test_missing_skill_file_does_not_count_as_successful_skill_use():
 
 
 @pytest.mark.asyncio
+async def test_draft_rejection_is_final_and_does_not_create_a_run(prompt_db):
+    from agent.evaluation.online_failures import (
+        record_online_failure, list_online_failures, capture_online_failure, OnlineCaptureRequest, reject_online_draft,
+    )
+    wb = Workbench(prompt_db)
+    request_id = str(uuid4())
+    await record_online_failure(prompt_db, request_id=request_id, owner="alice", thread_id="t",
+                                question="帮我采购比价", route="standard_quote", prompt_version=None)
+    draft = (await list_online_failures(prompt_db,"alice"))[0]["snapshot"]["draft"]
+    assert draft["scenarioId"] == "analyst-compare"
+    with pytest.raises(ValueError):
+        await reject_online_draft(prompt_db, request_id, "bob")
+    await reject_online_draft(prompt_db, request_id, "alice")
+    assert (await list_online_failures(prompt_db,"alice"))[0]["snapshot"]["draft"]["state"] == "REJECTED"
+    body = OnlineCaptureRequest(requestId=request_id, scenarioId="light-chat", title="review")
+    with pytest.raises(ValueError):
+        await capture_online_failure(wb, body, "alice")
+    assert await wb.repository.list_runs() == []
+
+
+@pytest.mark.asyncio
 async def test_online_failure_capture_is_owner_scoped_and_replays_original_question(prompt_db, monkeypatch):
     from agent.evaluation.online_failures import record_online_failure, list_online_failures, capture_online_failure, OnlineCaptureRequest
     wb = Workbench(prompt_db)
@@ -157,7 +180,12 @@ async def test_online_failure_capture_is_owner_scoped_and_replays_original_quest
     monkeypatch.setenv("TEST_PROVIDER_API_KEY", "private-key-not-for-evidence")
     request_id = str(uuid4())
     await record_online_failure(prompt_db, request_id=request_id, owner="alice", thread_id="test-thread", question="库存查询 token=private-key-not-for-evidence", route="lightweight", prompt_version="builtin-v1")
+    await record_online_failure(prompt_db, request_id=request_id, owner="alice", thread_id="test-thread",
+                                question="duplicate", route="direct", prompt_version=None)
     inbox = await list_online_failures(prompt_db, "alice")
+    assert inbox[0]["snapshot"]["draft"]["state"] == "PENDING"
+    assert inbox[0]["snapshot"]["draft"]["scenarioId"] == "light-read"
+    assert await wb.repository.list_runs() == []
     assert len(inbox) == 1
     assert "private-key-not-for-evidence" not in str(inbox)
     assert await list_online_failures(prompt_db, "other") == []
@@ -166,6 +194,9 @@ async def test_online_failure_capture_is_owner_scoped_and_replays_original_quest
         await capture_online_failure(wb, body, "other")
     result = await capture_online_failure(wb, body, "alice")
     assert await capture_online_failure(wb, body, "alice") == result
+    approved = (await list_online_failures(prompt_db, "alice"))[0]
+    assert approved["snapshot"]["draft"]["state"] == "APPROVED"
+    assert approved["failure_id"] == result["failureId"]
     snapshot = (await wb.failure(result["failureId"]))[1]
     assert snapshot["suite"]["scenarios"][0]["fixture"]["question"] == inbox[0]["snapshot"]["question"]
     assert snapshot["case"]["result"]["sourceRequestId"] == request_id

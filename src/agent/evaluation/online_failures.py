@@ -3,6 +3,9 @@ import json
 import os
 import re
 from uuid import uuid4
+from typing import Literal
+
+from agent.request_tasks import task_type
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -23,6 +26,22 @@ class OnlineCaptureRequest(BaseModel):
     title: str = Field(min_length=1, max_length=200)
 
 
+class RejectOnlineDraft(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    requestId: str = Field(min_length=1, max_length=36)
+    action: Literal["reject"]
+
+
+def suggested_draft(question, route):
+    scenario, title = {
+        "lookup": ("light-read", "查询业务数据"),
+        "compare": ("analyst-compare", "采购比价"),
+        "order": ("order-reject", "采购单审批"),
+        "chat": ("light-chat", "日常问答"),
+    }.get(task_type(question, route), (None, "其他任务"))
+    return {"state": "PENDING", "scenarioId": scenario, "title": f"线上回归 · {title}"}
+
+
 def redact_question(question):
     text = question[:8000]
     for key, value in os.environ.items():
@@ -34,21 +53,58 @@ def redact_question(question):
 async def record_online_failure(storage, *, request_id, owner, thread_id, question, route, prompt_version, trace_id=None):
     if not question or not question.strip():
         return  # Approval resumes need their original interaction, not an invented question.
-    snapshot = {"question": redact_question(question), "route": route, "promptVersion": prompt_version,
+    safe_question = redact_question(question)
+    snapshot = {"question": safe_question, "draft": suggested_draft(safe_question, route),
+                "route": route, "promptVersion": prompt_version,
                 "traceId": trace_id, "failureKind": "online-request-failure"}
     async with storage.cursor(transaction=True) as cur:
         await cur.execute("INSERT IGNORE INTO evaluation_online_failures(request_id,owner_user_id,thread_id,snapshot_json,created_at) VALUES(%s,%s,%s,%s,UTC_TIMESTAMP(6))",
             (request_id, owner, thread_id, json.dumps(snapshot, ensure_ascii=False)))
 
 
-async def list_online_failures(storage, actor):
+async def list_online_failures(storage, actor, *, page=1, size=50):
     async with storage.cursor() as cur:
-        await cur.execute("SELECT request_id,thread_id,snapshot_json,created_at,source_run_id FROM evaluation_online_failures WHERE owner_user_id=%s AND created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY ORDER BY created_at DESC LIMIT 50", (actor,))
+        await cur.execute("""
+            SELECT o.request_id,o.thread_id,o.snapshot_json,o.created_at,o.source_run_id,f.failure_id
+            FROM evaluation_online_failures o
+            LEFT JOIN evaluation_failures f ON f.source_run_id=o.source_run_id AND f.repetition=1
+            WHERE o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
+            ORDER BY (f.failure_id IS NULL AND COALESCE(o.snapshot_json->>'$.draft.state','PENDING') <> 'REJECTED') DESC,
+                     o.created_at DESC,o.request_id DESC LIMIT %s OFFSET %s
+        """, (actor, size, (page - 1) * size))
         rows = list(await cur.fetchall())
     for row in rows:
         value = row.pop("snapshot_json")
         row["snapshot"] = value if isinstance(value, dict) else json.loads(value)
+        snapshot = row["snapshot"]
+        if "draft" not in snapshot:
+            snapshot["draft"] = suggested_draft(snapshot["question"], snapshot.get("route"))
+        if row["failure_id"]:
+            snapshot["draft"]["state"] = "APPROVED"
+        elif row["source_run_id"]:
+            snapshot["draft"]["state"] = "IMPORTING"
     return rows
+
+
+async def reject_online_draft(storage, request_id, actor):
+    async with storage.cursor(transaction=True) as cur:
+        await cur.execute("""
+            SELECT source_run_id,snapshot_json FROM evaluation_online_failures
+            WHERE request_id=%s AND owner_user_id=%s AND created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY FOR UPDATE
+        """, (request_id, actor))
+        row = await cur.fetchone()
+        if not row:
+            raise ValueError("草稿已过期或无权访问")
+        if row["source_run_id"]:
+            raise ValueError("已开始导入，不能驳回")
+        snapshot = row["snapshot_json"]
+        snapshot = snapshot if isinstance(snapshot, dict) else json.loads(snapshot)
+        draft = snapshot.setdefault("draft", suggested_draft(snapshot["question"], snapshot.get("route")))
+        if draft["state"] != "REJECTED":
+            draft.update(state="REJECTED", reviewedBy=actor)
+            await cur.execute("UPDATE evaluation_online_failures SET snapshot_json=%s WHERE request_id=%s",
+                              (json.dumps(snapshot, ensure_ascii=False), request_id))
+    return {"state": "REJECTED"}
 
 
 async def capture_online_failure(workbench, request, actor):
@@ -56,7 +112,7 @@ async def capture_online_failure(workbench, request, actor):
     from agent.prompt_releases.bundles import digest
     from agent.evaluation.schemas import EvaluationSuite
     async with workbench.storage.cursor() as cur:
-        await cur.execute("SELECT * FROM evaluation_online_failures WHERE request_id=%s AND owner_user_id=%s", (request.requestId, actor))
+        await cur.execute("SELECT * FROM evaluation_online_failures WHERE request_id=%s AND owner_user_id=%s AND created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY", (request.requestId, actor))
         row = await cur.fetchone()
     if not row:
         raise ValueError("线上失败记录不存在或无权访问")
@@ -65,6 +121,8 @@ async def capture_online_failure(workbench, request, actor):
         return await workbench.capture(CaptureRequest(runId=row["source_run_id"], scenarioId=report["cases"][0]["scenarioId"], title=request.title), actor)
     snapshot = row["snapshot_json"]
     snapshot = snapshot if isinstance(snapshot, dict) else json.loads(snapshot)
+    if snapshot.get("draft", {}).get("state") == "REJECTED":
+        raise ValueError("该草稿已驳回")
     templates = real_suite(actor)
     template = next((s for s in templates.scenarios if s.id == request.scenarioId), None)
     if not template:
@@ -76,8 +134,12 @@ async def capture_online_failure(workbench, request, actor):
     manifest = manifest.model_copy(update={"runnerVersion": "online-failure-capture-v1"})
     run_id = str(uuid4())
     async with workbench.storage.cursor(transaction=True) as cur:
-        await cur.execute("SELECT source_run_id FROM evaluation_online_failures WHERE request_id=%s AND owner_user_id=%s FOR UPDATE", (request.requestId, actor))
+        await cur.execute("""SELECT source_run_id,snapshot_json->>'$.draft.state' AS draft_state
+            FROM evaluation_online_failures WHERE request_id=%s AND owner_user_id=%s
+            AND created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY FOR UPDATE""", (request.requestId, actor))
         current = await cur.fetchone()
+        if not current or current["draft_state"] == "REJECTED":
+            raise ValueError("草稿已过期或已驳回")
         if current["source_run_id"]:
             run_id = current["source_run_id"]
         else:
@@ -85,6 +147,8 @@ async def capture_online_failure(workbench, request, actor):
                 (run_id, suite.suiteId, actor, json.dumps({**manifest.model_dump(mode='json'), 'manifestFingerprint': manifest.fingerprint()}), json.dumps({'provenance': 'online-failure-capture', 'incomplete': True, 'reason': 'online_request_failure', 'sourceRequestId': request.requestId})))
             await cur.execute("INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,created_at,finished_at) VALUES(%s,%s,1,'FAILED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))",
                 (run_id, template.id, json.dumps({'fixture': fixture}, ensure_ascii=False), json.dumps({'reason': 'online_request_failure', 'sourceRequestId': request.requestId, 'traceId': snapshot.get('traceId'), 'replayUsesIsolatedFixtures': True})))
-            await cur.execute("UPDATE evaluation_online_failures SET source_run_id=%s WHERE request_id=%s", (run_id, request.requestId))
+            draft = {"state": "IMPORTING", "scenarioId": template.id, "title": request.title, "reviewedBy": actor}
+            await cur.execute("UPDATE evaluation_online_failures SET source_run_id=%s,snapshot_json=JSON_SET(snapshot_json,'$.draft',CAST(%s AS JSON)) WHERE request_id=%s",
+                              (run_id, json.dumps(draft, ensure_ascii=False), request.requestId))
     report = await workbench.repository.get_report(run_id)
     return await workbench.capture(CaptureRequest(runId=run_id, scenarioId=report['cases'][0]['scenarioId'], title=request.title), actor)

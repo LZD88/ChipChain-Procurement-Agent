@@ -31,7 +31,9 @@ from agent.evaluation.workbench import (
     Workbench,
     experiment_summary,
 )
-from agent.evaluation.online_failures import OnlineCaptureRequest, list_online_failures, capture_online_failure
+from agent.evaluation.online_failures import (
+    OnlineCaptureRequest, RejectOnlineDraft, list_online_failures, capture_online_failure, reject_online_draft,
+)
 from agent.evaluation.triage import TriageUpdate,ReviewUpdate,annotation,save_annotation,reviews_for_run
 from agent.evaluation.trends import MAX_RUNS, TrendSampleLimit, read_trend
 
@@ -476,14 +478,19 @@ async def rerun_evaluation(
 
 
 @router.get("/online-failures")
-async def online_failure_list(response: Response, actor: str = Depends(require_user)):
+async def online_failure_list(response: Response, actor: str = Depends(require_user),
+                              page: int = Query(1, ge=1, le=10000), size: int = Query(50, ge=1, le=50)):
     await _workbench_access(actor, response)
-    return {"items": await list_online_failures(mysql_storage, actor)}
+    rows = await list_online_failures(mysql_storage, actor, page=page, size=size)
+    return {"items": rows, "page": page, "size": size}
 
 
 @router.post("/online-failures/capture", status_code=201)
-async def online_failure_capture(body: OnlineCaptureRequest, response: Response, actor: str = Depends(require_user)):
+async def online_failure_capture(body: OnlineCaptureRequest | RejectOnlineDraft, response: Response, actor: str = Depends(require_user)):
     workbench = await _workbench_access(actor, response, maintain=True, action="ONLINE_FAILURE_CAPTURE")
+    if isinstance(body, RejectOnlineDraft):
+        response.status_code = 200
+        return await _workbench_action(reject_online_draft(mysql_storage, body.requestId, actor))
     return await _workbench_action(capture_online_failure(workbench, body, actor))
 
 

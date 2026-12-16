@@ -168,8 +168,10 @@ async def stream_chat_response(
     model_snapshot = runtime_configuration.snapshot()
     config.setdefault("metadata", {}).update(modelConfigRevision=model_snapshot.revision,
                                               modelConfigFingerprint=model_snapshot.fingerprint)
+    evidence_id = ((prompt_admission or {}).get("requestId")
+                   or (diagnostic.request_id if diagnostic else None) or str(uuid.uuid4()))
     trace_handle = langfuse_integration.begin(name=f"chat.{endpoint}",
-        request_id=(prompt_admission or {}).get("requestId") or str(uuid.uuid4()),
+        request_id=evidence_id,
         thread_id=thread_id, user_id=user_id, bundle=prompt_snapshot,
         metadata={**config["metadata"], "route": route_mode})
     if trace_handle.handler:
@@ -733,14 +735,14 @@ async def stream_chat_response(
                             "modelConfigRevision": model_snapshot.revision,
                             "modelConfigFingerprint": model_snapshot.fingerprint,
                             "langfuseTraceId": trace_handle.trace_id})
-                    if observation.outcome == "failure" and message:
-                        try:
-                            from agent.evaluation.online_failures import record_online_failure
-                            await record_online_failure(mysql_storage, request_id=prompt_admission["requestId"],
-                                owner=user_id, thread_id=thread_id, question=message, route=route_mode,
-                                prompt_version=prompt_snapshot.version if prompt_snapshot else None, trace_id=trace_handle.trace_id)
-                        except Exception as capture_error:
-                            logging.getLogger(__name__).warning("Online failure capture unavailable: %s", type(capture_error).__name__)
+                if observation.outcome == "failure" and message and not (run and run.suspended):
+                    try:
+                        from agent.evaluation.online_failures import record_online_failure
+                        await record_online_failure(mysql_storage, request_id=evidence_id,
+                            owner=user_id, thread_id=thread_id, question=message, route=route_mode,
+                            prompt_version=prompt_snapshot.version if prompt_snapshot else None, trace_id=trace_handle.trace_id)
+                    except Exception as capture_error:
+                        logging.getLogger(__name__).warning("Online failure capture unavailable: %s", type(capture_error).__name__)
             if cleanup_scope.cancel_called:
                 DIAGNOSTIC_WRITES.labels("finalize_timeout").inc()
         except Exception:
