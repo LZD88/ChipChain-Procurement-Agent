@@ -121,8 +121,7 @@ class CanaryGuardMaintenance:
                     and canary["p95Seconds"] > stable["p95Seconds"] * self.policy.p95_ratio + self.policy.p95_extra_seconds):
                 reasons.append("p95_regression")
             # summarize() only prices complete usage, and returns None if any price is missing.
-            if (stable["estimatedCostUsd"] is not None and canary["estimatedCostUsd"] is not None
-                    and stable["accountingScopes"] == canary["accountingScopes"]):
+            if comparable_costs(stable, canary):
                 stable_cost = stable["estimatedCostUsd"] / stable["usageSamples"]
                 canary_cost = canary["estimatedCostUsd"] / canary["usageSamples"]
                 if stable_cost > 0 and canary_cost > stable_cost * self.policy.cost_ratio:
@@ -200,3 +199,11 @@ class CanaryGuardMaintenance:
         self.task.cancel()
         await asyncio.gather(self.task, return_exceptions=True)
         self.task = None
+
+
+def comparable_costs(stable, canary):
+    """Never compare mixed prices, missing price metadata or different scopes."""
+    return bool(stable.get("priceFingerprint")
+                and stable["priceFingerprint"] == canary.get("priceFingerprint")
+                and stable["estimatedCostUsd"] is not None and canary["estimatedCostUsd"] is not None
+                and stable["accountingScopes"] == canary["accountingScopes"])

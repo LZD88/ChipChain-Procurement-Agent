@@ -19,9 +19,9 @@
         <article><small>发布状态</small><strong>{{ statusText }}</strong><span>{{ state.status === 'ROLLED_BACK' ? '上一次试用已结束，当前使用原有版本' : '先测试，再逐步启用' }}</span></article>
       </section>
       <aside v-if="advice" class="release-advice" :class="advice.action" role="status">
-        <b>发布建议 · {{ { promote: '全面发布', rollback: '回滚', observe: '继续观察' }[advice.action] }}</b>
+        <b>发布建议 · {{ { promote: '全面发布', rollback: '回滚', observe: '继续观察' }[advice.action] || '继续观察' }}</b>
         <span>{{ advice.reason }}</span>
-        <small>仅供判断，仍由你确认发布。自动止损按原规则运行。</small>
+        <small>仅供判断，发布操作需由有权限的人员确认。自动止损按原规则运行。</small>
       </aside>
       <nav class="steps" aria-label="发布步骤"><a v-for="(step, i) in steps" :key="step.id" href="#" @click.prevent="goTo(step.id)"><b>{{ i + 1 }}</b>{{ step.text }}</a></nav>
       <div class="columns">

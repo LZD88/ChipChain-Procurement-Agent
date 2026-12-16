@@ -14,7 +14,7 @@ from .repository import PromptRepository, ReleaseConflict, decode, now
 class PromptReleaseService(PromptRepository):
     async def release_advice(self, state, observations, guard):
         """Explain this rollout from the same samples as the page, without changing it."""
-        from .canary_guard import CanaryGuardMaintenance, CanaryGuardPolicy
+        from .canary_guard import CanaryGuardMaintenance, CanaryGuardPolicy, comparable_costs
 
         def decision(action, reason, **evidence):
             return {"action": action, "reason": reason, "revision": state["revision"],
@@ -31,6 +31,10 @@ class PromptReleaseService(PromptRepository):
             return decision("observe", "发布检查配置无效，请检查阈值。")
         if observations["hours"] != policy.window_hours:
             return decision("observe", "观察窗口已变更，请刷新后再判断。")
+        guard_check = CanaryGuardMaintenance(self.storage, policy=policy, service=self)
+        if not guard_check.assess(state, observations, {})["evaluated"]:
+            return decision("observe", f"两组各需至少 {policy.min_samples} 条完成、耗时和用量记录，样本仍不足。",
+                            samplesReady=False, offlinePassed=None)
         gate_valid = False
         try:
             async with self.storage.cursor() as cur:
@@ -39,28 +43,23 @@ class PromptReleaseService(PromptRepository):
         except (ReleaseConflict, ValueError):
             pass
         feedback = await self.feedback_counts(release, hours=policy.window_hours)
-        report = CanaryGuardMaintenance(self.storage, policy=policy, service=self).assess(
-            state, observations, feedback)
+        report = guard_check.assess(state, observations, feedback)
         stable, trial = (observations["cohorts"][name] for name in ("stable", "canary"))
         evidence = {"offlinePassed": gate_valid, "samplesReady": report["evaluated"]}
         if (await self.state())["revision"] != state["revision"]:
             return decision("observe", "版本已变化，请刷新后重新判断。")
-        if not report["evaluated"]:
-            return decision("observe", f"两组各需至少 {policy.min_samples} 条完成、耗时和用量记录，样本仍不足。", **evidence)
-        comparable = (stable.get("priceFingerprint") and stable["priceFingerprint"] == trial.get("priceFingerprint")
-                      and stable["accountingScopes"] == trial["accountingScopes"]
-                      and all(c["estimatedCostUsd"] is not None for c in (stable, trial)))
+        comparable = comparable_costs(stable, trial)
         labels = {"success_rate_drop": "成功率下降", "p95_regression": "P95 变慢",
                   "cost_regression": "单次费用上涨", "negative_feedback": "负反馈增加"}
-        reasons = [r for r in report["reasons"] if comparable or r != "cost_regression"]
+        reasons = report["reasons"]
         same = guard.get("releaseId") == release
         count = guard["consecutiveBreaches"] if same else 0
         evidence.update(costComparable=bool(comparable), reasons=reasons, consecutiveBreaches=count)
         if reasons:
             sustained = count >= policy.consecutive_breaches and set(reasons).intersection(guard.get("reasons", []))
+            progress = f"已连续异常 {count}/{policy.consecutive_breaches} 次。" if count else "等待下一次检查确认。"
             return decision("rollback" if sustained else "observe",
-                            "、".join(labels[r] for r in reasons) +
-                            f"。已连续异常 {count}/{policy.consecutive_breaches} 次。", **evidence)
+                            "、".join(labels[r] for r in reasons) + "。" + progress, **evidence)
         if not gate_valid:
             return decision("observe", "当前版本的离线评测已过期或未通过复核，请重新评测。", **evidence)
         if not comparable or stable["estimatedCostUsd"] <= 0:

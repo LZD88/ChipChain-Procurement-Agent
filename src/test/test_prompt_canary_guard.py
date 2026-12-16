@@ -33,7 +33,7 @@ async def activate_canary(storage):
     return repository, candidate.version, (await repository.state())["releaseId"]
 
 
-async def add_samples(storage, release_id, cohort, *, successes, durations, costs, feedback=0):
+async def add_samples(storage, release_id, cohort, *, successes, durations, costs, feedback=0, price_id="one"):
     request_ids = []
     async with storage.cursor(transaction=True) as cur:
         for index in range(len(durations)):
@@ -41,6 +41,7 @@ async def add_samples(storage, release_id, cohort, *, successes, durations, cost
             request_ids.append(request_id)
             status = "success" if index < successes else "failure"
             sample = {"durationSeconds": durations[index], "usageState": "complete",
+                      "priceFingerprint": price_id,
                       "accountingVersion": "invocation-v2", "accountingScope": "agent-only",
                       "inputTokens": 10, "outputTokens": 5, "estimatedCostUsd": costs[index]}
             await cur.execute("""
@@ -105,6 +106,18 @@ async def test_cost_comparison_uses_only_metered_requests(prompt_db, stable_n, c
     report = await CanaryGuardMaintenance(prompt_db, policy=policy()).inspect()
     assert report["evaluated"]
     assert ("cost_regression" in report["reasons"]) is breach
+
+
+@pytest.mark.asyncio
+async def test_price_change_is_not_cost_regression(prompt_db):
+    _, _, release_id = await activate_canary(prompt_db)
+    for arm, unit_price in (("stable", .01), ("canary", .03)):
+        await add_samples(prompt_db, release_id, arm, successes=20, durations=[1]*20,
+                          costs=[unit_price]*20, price_id=arm)
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy())
+    report = await guard.check_once()
+    assert report["evaluated"] and not report["reasons"]
+    assert report["consecutiveBreaches"] == 0
 
 
 @pytest.mark.asyncio
