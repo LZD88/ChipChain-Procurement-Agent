@@ -65,11 +65,12 @@ async def record_online_failure(storage, *, request_id, owner, thread_id, questi
 async def list_online_failures(storage, actor, *, page=1, size=50):
     async with storage.cursor() as cur:
         await cur.execute("""
-            SELECT o.request_id,o.thread_id,o.snapshot_json,o.created_at,o.source_run_id,f.failure_id
+            SELECT o.request_id,o.thread_id,o.snapshot_json,o.created_at,o.source_run_id,
+                   (SELECT MIN(f.failure_id) FROM evaluation_failures f
+                    WHERE f.source_run_id=o.source_run_id AND f.repetition=1) AS failure_id
             FROM evaluation_online_failures o
-            LEFT JOIN evaluation_failures f ON f.source_run_id=o.source_run_id AND f.repetition=1
             WHERE o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
-            ORDER BY (f.failure_id IS NULL AND COALESCE(o.snapshot_json->>'$.draft.state','PENDING') <> 'REJECTED') DESC,
+            ORDER BY (failure_id IS NULL AND COALESCE(o.snapshot_json->>'$.draft.state','PENDING') <> 'REJECTED') DESC,
                      o.created_at DESC,o.request_id DESC LIMIT %s OFFSET %s
         """, (actor, size, (page - 1) * size))
         rows = list(await cur.fetchall())
@@ -87,6 +88,8 @@ async def list_online_failures(storage, actor, *, page=1, size=50):
 
 
 async def reject_online_draft(storage, request_id, actor):
+    from agent.evaluation.quality_loop import audit
+
     async with storage.cursor(transaction=True) as cur:
         await cur.execute("""
             SELECT source_run_id,snapshot_json FROM evaluation_online_failures
@@ -104,6 +107,7 @@ async def reject_online_draft(storage, request_id, actor):
             draft.update(state="REJECTED", reviewedBy=actor)
             await cur.execute("UPDATE evaluation_online_failures SET snapshot_json=%s WHERE request_id=%s",
                               (json.dumps(snapshot, ensure_ascii=False), request_id))
+            await audit(cur, actor, "ONLINE_DRAFT_REJECT", request_id, {"state": "REJECTED"})
     return {"state": "REJECTED"}
 
 

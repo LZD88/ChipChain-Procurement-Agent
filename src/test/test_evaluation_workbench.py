@@ -151,6 +151,13 @@ async def test_missing_skill_file_does_not_count_as_successful_skill_use():
         assert assertion["actual"] is expected
 
 
+def test_online_draft_distinguishes_purchase_lookups_from_order_creation():
+    from agent.evaluation.online_failures import suggested_draft
+    assert suggested_draft("查询采购单状态", "lightweight")["scenarioId"] == "light-read"
+    assert suggested_draft("帮我比价，别下单", "sandbox")["scenarioId"] == "analyst-compare"
+    assert suggested_draft("创建采购单", "sandbox")["scenarioId"] == "order-reject"
+
+
 @pytest.mark.asyncio
 async def test_draft_rejection_is_final_and_does_not_create_a_run(prompt_db):
     from agent.evaluation.online_failures import (
@@ -165,6 +172,10 @@ async def test_draft_rejection_is_final_and_does_not_create_a_run(prompt_db):
     with pytest.raises(ValueError):
         await reject_online_draft(prompt_db, request_id, "bob")
     await reject_online_draft(prompt_db, request_id, "alice")
+    await reject_online_draft(prompt_db, request_id, "alice")
+    async with prompt_db.cursor() as cur:
+        await cur.execute("SELECT actor_user_id FROM evaluation_audit_events WHERE resource_id=%s AND action='ONLINE_DRAFT_REJECT'", (request_id,))
+        assert [event["actor_user_id"] for event in await cur.fetchall()] == ["alice"]
     assert (await list_online_failures(prompt_db,"alice"))[0]["snapshot"]["draft"]["state"] == "REJECTED"
     body = OnlineCaptureRequest(requestId=request_id, scenarioId="light-chat", title="review")
     with pytest.raises(ValueError):
