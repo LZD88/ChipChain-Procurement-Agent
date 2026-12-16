@@ -130,7 +130,8 @@ class UsageRecorder(BaseCallbackHandler):
         for key, usage in calls:
             model, category = models.get(key, "unknown"), categories.get(key, "agent")
             group = grouped.setdefault((model, category), {"model": model, "category": category,
-                "modelCalls": 0, "usageCalls": 0, "inputTokens": 0, "outputTokens": 0})
+                "modelCalls": 0, "usageCalls": 0, "inputTokens": 0, "outputTokens": 0,
+                "pricedCalls": 0, "knownCosts": {}})
             group["modelCalls"] += 1
             if usage is None:
                 continue
@@ -142,6 +143,8 @@ class UsageRecorder(BaseCallbackHandler):
                 amount = (usage[0] * price["inputPerMillion"] + usage[1] * price["outputPerMillion"]) / 1_000_000
                 currency = price["currency"]
                 costs[currency] = costs.get(currency, 0) + amount
+                group["pricedCalls"] += 1
+                group["knownCosts"][currency] = group["knownCosts"].get(currency, 0) + amount
                 priced_calls += 1
         complete = bool(calls) and len(known) == len(calls)
         cost_complete = complete and priced_calls == len(calls) and len(costs) == 1

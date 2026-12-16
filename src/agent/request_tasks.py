@@ -1,6 +1,9 @@
 """Coarse labels for telemetry and suggested regression templates, never for execution."""
 import re
 
+ORDER_ACTIONS = ("下单", "创建采购单", "创建采购", "生成采购单", "提交采购单", "生成订单", "order_create")
+NEGATED_ORDER = re.compile(r"(?:不(?:要|用|需要)?|禁止|别)\s*(?:" + "|".join((*ORDER_ACTIONS, "采购单")) + ")")
+
 
 def task_type(question, route, *, resume=False):
     if resume:
@@ -8,8 +11,8 @@ def task_type(question, route, *, resume=False):
     text = (question or "").lower()
     if route == "standard_quote":
         return "compare"
-    actions = re.sub(r"(?:不(?:要|用|需要)?|禁止|别)\s*(?:下单|创建采购单|生成订单)", "", text)
-    if any(word in actions for word in ("下单", "创建采购", "生成采购单", "提交采购单", "生成订单", "order_create")):
+    actions = NEGATED_ORDER.sub("", text)
+    if any(word in actions for word in ORDER_ACTIONS):
         return "order"
     if any(word in text for word in ("比价", "报价", "采购分析", "供应商推荐", "procurement_compare")):
         return "compare"

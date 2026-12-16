@@ -25,6 +25,8 @@ def test_nested_calls_deduplicate_and_pin_prices(monkeypatch):
     result=usage.result()
     assert result["modelCalls"]==3 and result["inputTokens"]==300 and result["outputTokens"]==60
     assert result["costState"]=="complete" and result["estimatedCostUsd"]==pytest.approx(.00042)
+    assert result["byModel"][0]["knownCosts"]["USD"] == pytest.approx(.00042)
+    assert result["byModel"][0]["pricedCalls"] == 3
     assert result["accountingVersion"]=="invocation-v2"
 
 def test_unknown_partial_and_zero_remain_different():
@@ -45,6 +47,8 @@ def test_missing_price_or_mixed_currencies_never_inherit_defaults():
     usage=UsageRecorder(prices=prices)
     finish(usage,"usd");finish(usage,"cny",model="deepseek-chat")
     assert set(usage.result()["knownCosts"])=={"USD","CNY"}
+    assert {g["model"]: list(g["knownCosts"]) for g in usage.result()["byModel"]} == {
+        "deepseek-chat": ["CNY"], "deepseek-flash": ["USD"]}
     assert usage.result()["estimatedCost"] is None
 
 def test_prechecks_have_their_own_scope():

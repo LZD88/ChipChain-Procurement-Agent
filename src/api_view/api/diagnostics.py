@@ -4,12 +4,22 @@ from datetime import datetime,timezone
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from agent.diagnostics import FIRST_ANSWER_TARGETS
+from agent.cost_analysis import cost_analysis
 from agent.mysql_storage import mysql_storage
 from api_view.auth import require_user
 
 router = APIRouter(prefix="/diagnostics")
 FIRST_ANSWER = "CAST(JSON_UNQUOTE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) AS DOUBLE)"
 FIRST_ANSWER_NUMBER = "JSON_TYPE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) IN ('INTEGER','DOUBLE','DECIMAL')"
+
+
+@router.get("/costs")
+async def costs(response: Response, actor: str = Depends(require_user),
+                hours: int = Query(24, ge=1, le=72), all_users: bool = False):
+    response.headers["Cache-Control"] = "no-store"
+    if all_users and not await mysql_storage.has_capability(actor, "diagnostics:view"):
+        raise HTTPException(403, "未开通跨用户请求诊断权限")
+    return await cost_analysis(mysql_storage, actor, hours, all_users=all_users)
 
 
 @router.get("/requests")

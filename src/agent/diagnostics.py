@@ -50,6 +50,7 @@ class RequestDiagnostic(BaseCallbackHandler):
         self.owner = None
         self.thread_id = None
         self.route = "unclassified"
+        self.task_type = "other"
         self.outcome = "cancelled"
         self.clock, self.started = clock, clock()
         self.usage = UsageRecorder()
@@ -144,7 +145,7 @@ class RequestDiagnostic(BaseCallbackHandler):
         COST_COVERAGE.labels(usage["costState"]).inc()
         # Only bounded explicit fields; never serialize callback arguments or messages.
         return {"requestId":self.request_id,"owner":self.owner,"threadId":self.thread_id,
-            "route":route,"outcome":status,"durationSeconds":duration,
+            "route":route,"taskType":self.task_type,"outcome":status,"durationSeconds":duration,
             "firstEventSeconds":self.first_event,"firstAnswerSeconds":self.first_answer,
             "stages":list(self.intervals),"overlappingStages":True,"links":dict(self.links),"usage":usage,
             "timingVersion":"application-v2","toolErrors":self.tool_errors,"completedAt":completed_at}

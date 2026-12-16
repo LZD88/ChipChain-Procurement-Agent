@@ -46,6 +46,7 @@ from agent.request_classifier import resolve_request_route
 from agent.runtime_config import RuntimeConfig
 from agent.prompt_releases.repository import PromptRepository, enabled as prompt_releases_enabled, ReleaseConflict
 from agent.prompt_releases.usage import UsageRecorder, CURRENT_USAGE
+from agent.request_tasks import task_type
 from agent.diagnostics import CURRENT_DIAGNOSTIC, DIAGNOSTIC_WRITES, current_stage
 
 
@@ -152,6 +153,7 @@ async def stream_chat_response(
     config.setdefault("callbacks", []).append(usage_recorder)
     if diagnostic:
         diagnostic.thread_id = thread_id
+        diagnostic.task_type = task_type(message, route_mode, resume=resume_data is not None)
         diagnostic.route = "resume" if resume_data is not None else route_mode
         config["callbacks"].append(diagnostic)
     if prompt_admission:
@@ -250,7 +252,9 @@ async def stream_chat_response(
                 CLASSIFIER_DURATION.labels(route.reason).observe(time.perf_counter() - classification_started)
             route_mode = route.mode
             observation.route = route_mode
-        if diagnostic: diagnostic.route = "resume" if resume_data is not None else route_mode
+        if diagnostic:
+            diagnostic.route = "resume" if resume_data is not None else route_mode
+            diagnostic.task_type = task_type(message, route_mode, resume=resume_data is not None)
         REQUEST_ROUTES.labels(route_mode, "guardrail" if route_mode == "direct" else route.reason).inc()
         if prompt_admission:
             yield create_sse_message({"type": "prompt_version", "version": prompt_snapshot.version if prompt_snapshot else None,

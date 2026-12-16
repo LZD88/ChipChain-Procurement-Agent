@@ -1,0 +1,119 @@
+"""Compare adjacent diagnostic windows, using only prices recorded at invocation."""
+import json
+from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+
+import aiomysql
+
+
+class Costs:
+    def __init__(self):
+        self.requests = self.measured = self.calls = self.no_calls = 0
+        self.amounts = defaultdict(float)
+        self.basis = None
+        self.mixed = False
+
+    def add(self, usage, calls, amounts, complete):
+        if usage.get("usageState") == "not-applicable" and usage.get("modelCalls") == 0:
+            self.no_calls += 1
+            return
+        self.requests += 1
+        self.calls += calls
+        if not complete or len(amounts) != 1:
+            return
+        currency, value = next(iter(amounts.items()))
+        self.measured += 1
+        self.amounts[currency] += value
+        basis = (usage.get("accountingVersion"), usage.get("accountingScope"),
+                 usage.get("priceFingerprint"), currency)
+        if not all(basis) or (self.basis is not None and self.basis != basis):
+            self.mixed = True
+        self.basis = basis
+
+    def result(self):
+        single = len(self.amounts) == 1
+        return {"requests": self.requests, "priced": self.measured, "calls": self.calls, "noCalls": self.no_calls,
+                "subtotals": dict(self.amounts), "currency": next(iter(self.amounts)) if single else None,
+                "average": sum(self.amounts.values()) / self.measured if single else None}
+
+
+class Comparison:
+    def __init__(self):
+        self.current, self.previous = Costs(), Costs()
+
+    def result(self):
+        current, previous = self.current.result(), self.previous.result()
+        reason = None
+        if not self.current.requests or not self.previous.requests:
+            reason = "no_samples"
+        elif any(group.measured != group.requests for group in (self.current, self.previous)):
+            reason = "missing_prices"
+        elif self.current.mixed or self.previous.mixed or self.current.basis != self.previous.basis:
+            reason = "different_basis"
+        elif not previous["average"]:
+            reason = "zero_baseline"
+        return {"current": current, "previous": previous, "reason": reason,
+                "savingRate": None if reason else 1 - current["average"] / previous["average"]}
+
+
+def add_request(groups, window, route, task, usage):
+    calls = usage.get("modelCalls") or 0
+    costs = usage.get("knownCosts") or {}
+    complete = usage.get("costState") == "complete"
+    for key in (("total", "all"), ("route", route), ("task", task or "unknown")):
+        getattr(groups[key], window).add(usage, calls, costs, complete)
+
+    # A model may serve several stages in one request. Count it once per request.
+    if not calls and usage.get("usageState") == "not-applicable":
+        return
+    models = defaultdict(list)
+    for row in usage.get("byModel") or []:
+        models[row.get("model") or "unknown"].append(row)
+    if not models:
+        models["unknown"] = []
+    for model, entries in models.items():
+        if len(models) == 1:
+            # Older diagnostics only stored a request total. Never split it by token share.
+            model_calls, amounts, priced = calls, costs, complete
+        else:
+            model_calls = sum(row.get("modelCalls") or 0 for row in entries)
+            amounts = defaultdict(float)
+            for row in entries:
+                for currency, amount in row.get("knownCosts", {}).items():
+                    amounts[currency] += amount
+            priced = all(row.get("modelCalls") and row.get("pricedCalls") == row["modelCalls"] for row in entries)
+        getattr(groups["model", model], window).add(usage, model_calls, amounts, priced)
+
+
+async def cost_analysis(storage, actor, hours, *, all_users=False):
+    end = datetime.now(timezone.utc)
+    middle = end - timedelta(hours=hours)
+    start = middle - timedelta(hours=hours)
+    # The table retains seven days. Stream bounded columns, never prompts or tool results.
+    query = """
+        SELECT created_at, route, summary_json->>'$.taskType' AS task,
+               JSON_EXTRACT(summary_json,'$.usage') AS usage_json
+        FROM agent_request_diagnostics
+        WHERE created_at >= %s AND created_at < %s AND outcome IN ('success','failure')
+    """
+    params = [start.replace(tzinfo=None), end.replace(tzinfo=None)]
+    if not all_users:
+        query += " AND owner_user_id=%s"
+        params.append(actor)
+    edge = middle.replace(tzinfo=None)
+    groups = defaultdict(Comparison)
+    async with storage.pool.acquire() as connection:
+        async with connection.cursor(aiomysql.SSDictCursor) as cursor:
+            await cursor.execute(query, params)
+            async for row in cursor:
+                usage = row["usage_json"]
+                if isinstance(usage, (bytes, str)):
+                    usage = json.loads(usage)
+                window = "current" if row["created_at"] >= edge else "previous"
+                add_request(groups, window, row["route"], row["task"], usage or {})
+    totals = groups.pop(("total", "all"), Comparison()).result()
+    by = {"task": [], "route": [], "model": []}
+    for (dimension, key), values in sorted(groups.items()):
+        by[dimension].append({"name": key, **values.result()})
+    return {"hours": hours, "since": start, "boundary": middle, "until": end,
+            "allUsers": all_users, "total": totals, "groups": by}
