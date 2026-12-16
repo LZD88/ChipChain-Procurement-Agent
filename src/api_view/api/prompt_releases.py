@@ -131,7 +131,9 @@ async def observations(response: Response, hours: int = Query(24, ge=1, le=720),
     if not data.get("releaseId") or guard["releaseId"] != data.get("releaseId"):
         guard = {"releaseId": None, "consecutiveBreaches": 0, "reasons": [], "updatedAt": None}
     response.headers["Cache-Control"] = "no-store"
-    return {**data, "canaryGuard": {**guard, "policy": policy}}
+    state = {**await execute(repo.state()), "enabled": enabled()}
+    advice = await execute(repo.release_advice(state, data, guard)) if state.get("canary") else None
+    return {**data, "canaryGuard": {**guard, "policy": policy}, "releaseAdvice": advice}
 
 
 @router.get("/evaluations/{run_id}")

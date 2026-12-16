@@ -18,6 +18,11 @@
         <article><small>小范围试用</small><strong>{{ state.canary ? `${state.percentage}% 用户试用中` : '尚未开启' }}</strong><span>{{ state.canary ? versionName(state.canary) : '聊天继续使用正式版本' }}</span></article>
         <article><small>发布状态</small><strong>{{ statusText }}</strong><span>{{ state.status === 'ROLLED_BACK' ? '上一次试用已结束，当前使用原有版本' : '先测试，再逐步启用' }}</span></article>
       </section>
+      <aside v-if="advice" class="release-advice" :class="advice.action" role="status">
+        <b>发布建议 · {{ { promote: '全面发布', rollback: '回滚', observe: '继续观察' }[advice.action] }}</b>
+        <span>{{ advice.reason }}</span>
+        <small>仅供判断，仍由你确认发布。自动止损按原规则运行。</small>
+      </aside>
       <nav class="steps" aria-label="发布步骤"><a v-for="(step, i) in steps" :key="step.id" href="#" @click.prevent="goTo(step.id)"><b>{{ i + 1 }}</b>{{ step.text }}</a></nav>
       <div class="columns">
         <section id="edit-step" class="panel">
@@ -91,6 +96,12 @@ const gateExpired = computed(() => gate.value?.expiresAt && new Date(utc(gate.va
 const matchingRuns = computed(() => runs.value.candidate?.promptVersion === selected.value && runs.value.stable?.promptVersion === state.value?.stable)
 const canTest = computed(() => capabilities.value.maintain && !busy.value && selected.value && selected.value !== state.value?.stable && !dirty.value && !isRevoked.value && !pairRunning.value)
 const guardConfigurationInvalid = computed(() => !!observations.value?.canaryGuard?.policy?.configurationError)
+const advice = computed(() => {
+  const item = observations.value?.releaseAdvice
+  if (!state.value?.canary || !item) return null
+  return item.revision === state.value.revision && item.releaseId === state.value.releaseId
+    ? item : { action: 'observe', reason: '试用版本有变化，请刷新后再判断。' }
+})
 const enoughSamples = computed(() => !guardConfigurationInvalid.value && observations.value?.hours === observations.value?.canaryGuard?.policy?.windowHours && ['stable', 'canary'].every(arm => {
   const cohort = observations.value?.cohorts?.[arm]
   return cohort?.completedCount >= guardMinimumSamples.value && cohort?.durationSamples >= guardMinimumSamples.value && cohort?.usageSamples >= guardMinimumSamples.value
@@ -108,7 +119,7 @@ const autoGuardText = computed(() => {
   if (!guard.policy?.enabled) return '当前未启用自动检查。'
   if (guard.releaseId !== observations.value?.releaseId) return '已切换试用版本，正在等待自动止损状态更新。'
   if (!guardTelemetryReady.value) return '完成、耗时或费用样本不足，暂不判定自动止损。'
-  if (!guard.reasons?.length) return '成功率、P95、成本和人工反馈当前正常。连续劣化会自动恢复正式版。'
+  if (!guard.reasons?.length) return '上次检查未记录异常。连续劣化会自动恢复正式版。'
   const labels = { success_rate_drop: '成功率下降', p95_regression: 'P95 变慢', cost_regression: '单次成本升高', negative_feedback: '人工负反馈增加' }
   return `${guard.reasons.map(reason => labels[reason] || reason).join('、')}；已连续 ${guard.consecutiveBreaches || 0} / ${guard.policy?.consecutiveBreaches || 3} 次，达到阈值后自动恢复正式版。`
 })
@@ -209,4 +220,7 @@ onBeforeUnmount(() => { disposed = true; selectionEpoch++; progressEpoch++; clea
 @media(max-width:600px){.release-page{padding-top:18px}.release-header{gap:12px;padding-bottom:16px}.release-page .back-link{padding-inline:12px;font-size:14px;gap:7px}.release-page .refresh-button{padding-inline:12px;font-size:14px}.hero{align-items:stretch;flex-direction:column;gap:20px;padding:24px 0}.hero h1{font-size:27px}.release-page .help-button{width:100%;min-width:0;padding:13px 16px}.summary{grid-template-columns:minmax(0,1fr)}.summary article{gap:5px}.steps{grid-template-columns:minmax(0,1fr);gap:0}.steps a{padding:9px 12px}.panel{padding:22px 18px}.panel h2{font-size:19px}.history-panel li{flex-direction:column;gap:3px}}
 @media(prefers-reduced-motion:reduce){.release-page button,.help-button svg{transition:none}}
 .auto-guard{margin:14px 0 0;padding:11px 13px;border:1px solid #c9ded6;border-radius:8px;background:#edf7f2;color:#315e4e;font-size:13px;line-height:1.75}.auto-guard strong{margin-right:8px;color:#17654f}.auto-guard.warning{border-color:#ecd2ad;background:#fff5e5;color:#875226}
+.release-advice{display:grid;gap:4px;padding:16px 20px;margin:14px 0;border-radius:12px;background:#fff7e6;color:#794b12;font-size:15px;line-height:1.6}
+.release-advice.promote{background:#eaf7f1;color:#17624d}.release-advice.rollback{background:#fff0ed;color:#9b3325}
+.release-advice small{font-size:13px}
 </style>

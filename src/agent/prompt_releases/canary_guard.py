@@ -97,6 +97,10 @@ class CanaryGuardMaintenance:
             hours=self.policy.window_hours, release_id=state["releaseId"]
         )
         feedback = await self.service.feedback_counts(state["releaseId"], hours=self.policy.window_hours)
+        return self.assess(state, observations, feedback)
+
+    def assess(self, state, observations, feedback):
+        """Evaluate a snapshot without persisting a check or advancing the guard."""
         stable, canary = observations["cohorts"]["stable"], observations["cohorts"]["canary"]
         evaluated = bool(
             stable["completedCount"] >= self.policy.min_samples

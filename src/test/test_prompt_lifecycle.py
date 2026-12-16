@@ -69,6 +69,9 @@ async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db, monkeypatch)
             await cur.execute("INSERT INTO app_users VALUES(%s,'test',UTC_TIMESTAMP(6))", (name,))
     canary = await service.transition("canary", "alice", expected_revision=1, idempotency_key="start", gateId=gate["gateId"])
     assert canary["percentage"] == 10 and canary["salt"] == salt
+    active_guard = await service.guard_state()
+    waiting = await service.release_advice(canary, await service.observations(), active_guard)
+    assert waiting["action"] == "observe" and not waiting["samplesReady"]
     assert await service.transition("canary", "alice", expected_revision=1, idempotency_key="start", gateId=gate["gateId"]) == canary
     with pytest.raises(ReleaseConflict, match="幂等"):
         await service.transition("canary", "alice", expected_revision=1, idempotency_key="start", gateId="other")
@@ -82,8 +85,21 @@ async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db, monkeypatch)
             assert admitted["cohort"] == ("canary" if expected else "stable")
             await service.finalize(admitted, "success", {
                 "durationSeconds": 1, "usageState": "complete", "accountingVersion": "invocation-v2",
+                "priceFingerprint": "test-price",
                 "accountingScope": "agent-only", "inputTokens": 1, "outputTokens": 1, "estimatedCostUsd": .001,
             })
+    observed = await service.observations()
+    assert (await service.release_advice(canary, observed, active_guard))["action"] == "promote"
+    observed["cohorts"]["canary"]["priceFingerprint"] = "other-price"
+    assert (await service.release_advice(canary, observed, active_guard))["action"] == "observe"
+    observed["cohorts"]["canary"]["p95Seconds"] = 15
+    for _ in range(3):
+        await service.record_canary_guard(canary["releaseId"], evaluated=True, reasons=["p95_regression"])
+    prior = await service.guard_state()
+    assert (await service.release_advice(canary, observed, prior))["action"] == "rollback"
+    assert await service.guard_state() == prior
+    assert (await service.state())["canary"] == v2.version
+    await service.reset_canary_guard()
     monkeypatch.setenv("PROMPT_CANARY_GUARD_MIN_SAMPLES", "21")
     with pytest.raises(ReleaseConflict, match="21"):
         await service.transition("promote", "alice", expected_revision=2, idempotency_key="configured-minimum")
