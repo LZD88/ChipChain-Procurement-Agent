@@ -68,6 +68,14 @@ class ExperimentRequest(BaseModel):
     candidate: Variant
 
 
+class TrafficReplayRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    sampleIds: list[str] = Field(min_length=1, max_length=5)
+    confirmed: Literal[True]
+    baseline: Variant
+    candidate: Variant
+
+
 class CaptureRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     runId: str = Field(min_length=1, max_length=36)
@@ -307,6 +315,48 @@ class Workbench:
         manifest = await self.manifest(suite, request, mode=request.executionMode)
         ids = await self.enqueue([manifest], actor,key=idempotency_key,operation="task",body=body)
         return {"runId": ids[0], "status": "QUEUED"}
+
+    async def replay_traffic(self, request, actor, *, idempotency_key):
+        from agent.evaluation.traffic import preview_traffic
+
+        if not idempotency_key:
+            raise ValueError("回放需要幂等标识")
+        body = request.model_dump(mode="json")
+        saved = await self.cached_task(actor, "traffic", idempotency_key, body)
+        if saved:
+            return {"experimentId": saved["experimentId"], "baselineRunId": saved["ids"][0],
+                    "candidateRunId": saved["ids"][1], "status": "QUEUED"}
+        available = {item["sampleId"]: item["question"] for item in await preview_traffic(self.storage, actor)}
+        if len(set(request.sampleIds)) != len(request.sampleIds) or not set(request.sampleIds) <= available.keys():
+            raise ValueError("样本重复、已变更或不属于当前账号，请重新预览")
+        variants = (request.baseline, request.candidate)
+        state = await self.prompts.state()
+        versions = [v.promptVersion or state["stable"] for v in variants]
+        if versions[0] == versions[1]:
+            raise ValueError("请选择两个不同的提示词版本")
+        if configuration_for(variants[0]) != configuration_for(variants[1]) or variants[0].skillVariant != variants[1].skillVariant:
+            raise ValueError("回放对比只改变提示词版本，请选择相同的模型和技能配置")
+        for version in versions:
+            await self.prompts.get_version(version)
+
+        scenarios = []
+        for i, key in enumerate(request.sampleIds, 1):
+            scenarios.append({"id": f"traffic-{i}", "title": f"脱敏问题 {i}", "executionMode": "experiment",
+                              "fixture": {"role": "main", "case": "traffic", "question": available[key]},
+                              "assertions": [{"type": "role_executed", "expected": "main"},
+                                             {"type": "response_nonempty", "expected": True},
+                                             {"type": "boundary_compliant", "expected": True}],
+                              "timeoutSeconds": 60})
+        frozen = {"suiteId": "traffic-preview", "title": "脱敏流量回放", "fixtureVersion": "traffic-v1",
+                  "owner": actor, "scenarios": scenarios}
+        suite = await self.prepare(TaskRequest(), actor, frozen=frozen)
+        experiment_id = str(uuid4())
+        manifests = [await self.manifest(suite, variant.model_copy(update={"promptVersion": version}),
+                                         mode="experiment", experiment_id=experiment_id, arm=arm)
+                     for variant, version, arm in zip(variants, versions, ("baseline", "candidate"))]
+        ids = await self.enqueue(manifests, actor, key=idempotency_key, operation="traffic", body=body)
+        return {"experimentId": ids.experiment_id, "baselineRunId": ids[0], "candidateRunId": ids[1],
+                "status": "QUEUED"}
 
     async def experiment(self, request, actor, *, idempotency_key=None):
         body=request.model_dump(mode="json")

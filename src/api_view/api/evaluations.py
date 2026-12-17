@@ -20,6 +20,7 @@ from agent.evaluation.reporting import portable_report, render_markdown
 from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.mysql_storage import mysql_storage
+from agent.evaluation.workbench import TrafficReplayRequest
 from api_view.auth import require_same_origin_request, require_user
 from agent.evaluation.workbench import (
     CaptureRequest,
@@ -493,9 +494,18 @@ async def online_failure_capture(body: OnlineCaptureRequest | RejectOnlineDraft,
     return await _workbench_action(capture_online_failure(workbench, body, actor))
 
 
+@router.get("/traffic-samples")
+async def traffic_samples(response: Response, actor: str = Depends(require_user)):
+    from agent.evaluation.traffic import preview_traffic
+    await _workbench_access(actor, response, maintain=True, action="TRAFFIC_PREVIEW")
+    return {"items": await preview_traffic(mysql_storage, actor)}
+
+
 @router.post("/experiments", status_code=202)
-async def create_experiment(body: ExperimentRequest, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
+async def create_experiment(body: ExperimentRequest | TrafficReplayRequest, response: Response, actor: str = Depends(require_user), idempotency_key: str | None = Header(None,max_length=128)):
     workbench = await _workbench_access(actor, response, maintain=True, action="EXPERIMENT_CREATE")
+    if isinstance(body, TrafficReplayRequest):
+        return await _workbench_action(workbench.replay_traffic(body, actor, idempotency_key=idempotency_key))
     return await _workbench_action(workbench.experiment(body, actor,idempotency_key=idempotency_key))
 
 
