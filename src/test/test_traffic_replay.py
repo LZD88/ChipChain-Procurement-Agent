@@ -4,7 +4,7 @@ from fastapi import FastAPI
 from langchain_core.messages import AIMessage
 
 from agent.authorization import EVALUATION_MAINTAIN
-from agent.evaluation.prompt_candidate_runner import run_candidate_case
+from agent.evaluation.prompt_candidate_runner import run_prompt_candidate
 from agent.evaluation.schemas import EvaluationSuite
 from agent.evaluation.traffic import preview_traffic
 from agent.evaluation.workbench import Workbench
@@ -53,8 +53,19 @@ async def test_preview_consent_scope_and_isolated_pair(prompt_db, monkeypatch):
         suite = EvaluationSuite.model_validate((await wb.repository.get_suite(a["suite_id"], 1))["suite"])
         scenario, = suite.scenarios
         assert scenario.fixture["question"] == item["question"]
-        for run in (a, b):
+        for _ in (a, b):
+            run_id = await wb.repository.claim_next_run(worker_id="traffic-worker")
+            run = await wb.repository.get_run(run_id)
             assert run["execution_mode"] == "experiment" and run["manifest"]["environment"] == "isolated-test"
             bundle = await wb.prompts.get_version(run["manifest"]["promptVersion"])
-            case = await run_candidate_case(bundle, scenario, Model(responses=[AIMessage(content="已收到")]), environment={})
+            model = Model(responses=[AIMessage(content=bundle.version)])
+            report = await run_prompt_candidate(bundle, suite, model, environment={})
+            case, = report.pop("cases")
             assert case["status"] == "PASSED" and not case["result"]["businessEvents"]
+            await wb.repository.persist_candidate(run_id, "traffic-worker", case=case)
+            await wb.repository.persist_candidate(run_id, "traffic-worker", status="COMPLETED")
+            saved, = (await client.get("/api/evaluations/runs/" + run_id)).json()["cases"]
+            assert saved["input"]["fixture"]["question"] == item["question"]
+            assert saved["result"]["output"] == bundle.version
+        detail = (await client.get(endpoint + "/" + result.json()["experimentId"])).json()
+        assert detail["comparison"]["paired"]["pairedCount"] == 1
