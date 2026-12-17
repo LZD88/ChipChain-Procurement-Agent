@@ -83,6 +83,33 @@ async def test_mixed_currency_requests_only_have_per_model_estimates(prompt_db):
 
 
 @pytest.mark.asyncio
+async def test_cost_drilldown_uses_displayed_model_window_and_privileges(prompt_db, monkeypatch):
+    monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
+    app = FastAPI()
+    app.include_router(diagnostics.router, prefix="/api")
+    app.dependency_overrides[require_user] = lambda: "alice"
+    prices = {**PRICES, "deepseek-chat": {"inputPerMillion": 2, "outputPerMillion": 4, "currency": "CNY"}}
+    await record(prompt_db, 95, scale=80)
+    await record(prompt_db, 10, owner="bob", scale=50)
+    await record(prompt_db, 10, prices=prices, models=("deepseek-chat", "deepseek-flash", "deepseek-flash"))
+    await record(prompt_db, 20, scale=3)
+    await record(prompt_db, 20, prices={})
+    url = "/api/diagnostics/costs"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        data = (await client.get(url, params={"hours": 1})).json()
+        params = {"model": "deepseek-flash", "start": data["boundary"], "end": data["until"]}
+        result = (await client.get(url, params=params)).json()
+        assert result["excluded"] == 1
+        assert [x["amount"] for x in result["items"]] == pytest.approx([.00042, .00028])
+        assert result["items"][1]["calls"] == 2
+        assert (await client.get(url, params={**params, "all_users": True})).status_code == 403
+        assert (await client.get(url, params={**params, "end": data["boundary"]})).status_code == 422
+        for item in result["items"]:
+            detail = await client.get("/api/diagnostics/requests/" + item["requestId"])
+            assert detail.status_code == 200 and detail.json()["requestId"] == item["requestId"]
+
+
+@pytest.mark.asyncio
 async def test_incomplete_prices_and_changed_tariffs_suppress_savings(prompt_db):
     await record(prompt_db, 90)
     await record(prompt_db, 30, prices={"deepseek-flash": {**PRICES["deepseek-flash"], "inputPerMillion": 2}})

@@ -85,6 +85,53 @@ def add_request(groups, window, route, task, usage):
         getattr(groups["model", model], window).add(usage, model_calls, amounts, priced)
 
 
+async def cost_requests(storage, actor, model, start, end, *, all_users=False):
+    """Top 10 measured contributions per currency for exactly the displayed window."""
+    import heapq
+
+    query = """
+        SELECT request_id,created_at,route,outcome,JSON_EXTRACT(summary_json,'$.usage') AS usage_json
+        FROM agent_request_diagnostics
+        WHERE created_at >= %s AND created_at < %s AND created_at>=UTC_TIMESTAMP(6)-INTERVAL 7 DAY
+          AND outcome IN ('success','failure')
+    """
+    args = [start, end]
+    if not all_users:
+        query += " AND owner_user_id=%s"
+        args.append(actor)
+    if model != "unknown":
+        query += " AND JSON_CONTAINS(JSON_EXTRACT(summary_json,'$.usage.byModel[*].model'),%s)"
+        args.append(json.dumps(model))
+    top = defaultdict(list)
+    excluded = 0
+    async with storage.pool.acquire() as connection:
+        async with connection.cursor(aiomysql.SSDictCursor) as cursor:
+            await cursor.execute(query, args)
+            async for row in cursor:
+                usage = row["usage_json"]
+                if isinstance(usage, (bytes, str)):
+                    usage = json.loads(usage)
+                groups = defaultdict(Comparison)
+                add_request(groups, "current", row["route"], None, usage or {})
+                group = groups.get(("model", model))
+                if not group:
+                    continue
+                cost = group.current
+                if not cost.measured:
+                    excluded += 1
+                    continue
+                currency, amount = next(iter(cost.amounts.items()))
+                item = {"requestId": row["request_id"], "route": row["route"], "outcome": row["outcome"],
+                        "createdAt": row["created_at"].replace(tzinfo=timezone.utc), "calls": cost.calls,
+                        "currency": currency, "amount": amount}
+                heap = top[currency]
+                heapq.heappush(heap, (amount, row["request_id"], item))
+                if len(heap) > 10:
+                    heapq.heappop(heap)
+    return {"model": model, "excluded": excluded, "items": [
+        item for currency in sorted(top) for _, _, item in sorted(top[currency], reverse=True)]}
+
+
 async def cost_analysis(storage, actor, hours, *, all_users=False):
     end = datetime.now(timezone.utc)
     middle = end - timedelta(hours=hours)
