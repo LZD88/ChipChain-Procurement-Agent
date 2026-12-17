@@ -116,6 +116,16 @@ async def gates(body: GateBody, response: Response, actor=Depends(require_user))
     return await execute(repo.gate(body.stableRunId, body.candidateRunId, actor))
 
 
+@router.get("/report")
+async def report(response: Response, releaseId: str | None = Query(None, min_length=1, max_length=36),
+                 hours: int = Query(24, ge=1, le=720), actor=Depends(require_user)):
+    from agent.prompt_releases.report import release_report
+
+    repo = await authorize(actor)
+    response.headers["Cache-Control"] = "no-store"
+    return {"report": await execute(release_report(repo, releaseId, hours))}
+
+
 @router.get("/observations")
 async def observations(response: Response, hours: int = Query(24, ge=1, le=720), actor=Depends(require_user)):
     repo = await authorize(actor)
