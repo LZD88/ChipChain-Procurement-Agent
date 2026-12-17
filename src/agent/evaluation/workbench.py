@@ -336,6 +336,7 @@ class Workbench:
 
     async def replay_traffic(self, request, actor, *, idempotency_key):
         from agent.evaluation.traffic import preview_traffic
+        from agent.policies.safety_stock import is_safety_stock_question
 
         if not idempotency_key:
             raise ValueError("回放需要幂等标识")
@@ -365,6 +366,8 @@ class Workbench:
                                              {"type": "response_nonempty", "expected": True},
                                              {"type": "boundary_compliant", "expected": True}],
                               "timeoutSeconds": 60})
+            if is_safety_stock_question(available[key]):
+                scenarios[-1]["assertions"].append({"type": "business_contract", "expected": True})
         frozen = {"suiteId": "traffic-preview", "title": "脱敏流量回放", "fixtureVersion": "traffic-v1",
                   "owner": actor, "scenarios": scenarios}
         suite = await self.prepare(TaskRequest(), actor, frozen=frozen)

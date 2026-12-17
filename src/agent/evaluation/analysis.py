@@ -51,6 +51,10 @@ def attribute_case(case: dict) -> dict:
         return finding("tool", "未观察到要求的工具调用，请核对工具选择和可用性", inferred=True)
     if "response_nonempty" in failed and not result.get("interrupted"):
         return finding("model", "未获得有效回答，请核对模型输出和结束原因", inferred=True)
+    if "business_contract" in failed:
+        for check in (result.get("businessQuality") or {}).get("checks", []):
+            if check.get("rule") == "safety_stock" and check.get("passed") is False:
+                return finding("model", check["evidence"])
     return finding("unknown", "证据不足，请查看该次执行的断言和事件")
 
 

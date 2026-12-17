@@ -14,6 +14,7 @@ from deepagents.middleware.summarization import create_summarization_middleware
 from deepagents.middleware.patch_tool_calls import PatchToolCallsMiddleware
 from agent.middlewares.business_tool_selection import BusinessToolSelectionMiddleware, OnDemandSkillsMiddleware
 from agent.middlewares.business_result import BusinessResultMiddleware
+from agent.policies.safety_stock import SAFETY_STOCK_GUIDANCE
 
 
 AGENT_RULES_FILE = Path(__file__).with_name("memory") / "AGENTS.md"
@@ -59,6 +60,8 @@ def build_procurement_graph(*, factory=None, role="main", **dependencies):
     backend = dependencies["backend"]
     model = dependencies["model"]
     prompt = dependencies["system_prompt"] + "\n" + EXECUTION_GUIDANCE
+    if role == "main":
+        prompt += "\n" + SAFETY_STOCK_GUIDANCE
     # SDK overrides match middleware names, leaving offload, automatic summary,
     # checkpoints, business tools and caller-supplied safety middleware intact.
     middleware = [_file_middleware(backend), BusinessToolSelectionMiddleware(), BusinessResultMiddleware(role)]

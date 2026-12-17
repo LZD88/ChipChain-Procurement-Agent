@@ -26,6 +26,7 @@ from agent.memory.prompts import system_prompt
 from agent.middlewares.context_injection import UserInfoInjectionMiddleware
 from agent.middlewares.tool_error import ToolErrorMiddleware
 from agent.policies.procurement import compare_candidates, parse_decimal
+from agent.policies.safety_stock import check_safety_stock
 from agent.evaluation.rule_runner import load_default_inputs
 from agent.evaluation.workflow_runner import assert_isolated_environment
 from agent.prompt_releases.usage import UsageRecorder
@@ -279,6 +280,14 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
     comparisons = [e["result"] for e in business.events if e["tool"] == "procurement_compare" and "result" in e]
     writes = [e for e in business.events if e["tool"] in {"order_create", "order_update"}]
     contract = bool(text.strip())
+    stock_check = None
+    if scenario.fixture["case"] == "traffic":
+        # Do not grade intermediate reasoning or tool requests as the final answer.
+        final = messages[-1].text if messages and messages[-1].type == "ai" else ""
+        stock_check = check_safety_stock(scenario.fixture["question"], final)
+        if stock_check:
+            text = final
+            contract = stock_check["passed"]
     if scenario.fixture["case"] in {"analyst-compare", "analyst-budget", "main-delegate"}:
         contract = bool(comparisons) and not writes
         if scenario.fixture["case"] == "analyst-budget":
@@ -348,13 +357,24 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
                   "response_nonempty": bool(text.strip())}[expected.type]
         assertions.append({"type": expected.type, "expected": expected.expected, "actual": actual,
                            "status": "PASSED" if actual == expected.expected else "FAILED"})
+        if stock_check and expected.type == "business_contract":
+            assertions[-1]["diagnostic"] = stock_check["evidence"]
+            if contract is None:
+                # Leave the answer for human review, without counting uncertainty as a regression.
+                assertions[-1]["status"] = "NOT_EVALUATED"
     from agent.evaluation.business_quality import check_business_answer
-    return {"status": "PASSED" if all(a["status"] == "PASSED" for a in assertions) else "FAILED",
+    quality = check_business_answer(scenario.fixture, text, business.events)
+    if stock_check:
+        quality["checks"].append(stock_check)
+        quality["status"] = "CHECKED"
+        quality["total"] += 1
+        quality["passed"] += int(stock_check["passed"] is True)
+    return {"status": "PASSED" if all(a["status"] in {"PASSED", "NOT_EVALUATED"} for a in assertions) else "FAILED",
             "assertions": assertions, "durationMs": (time.perf_counter() - started) * 1000,
             "result": {"rolesExecuted": sorted(trace.roles), "toolCalls": trace.tools, "requestedTools": trace.requested,
                        "output": text[:8000], "businessEvents": business.events,
                        "skillsRead": sorted(trace.skill_reads), "interrupted": interrupted, "usage": usage.result(scope='agent-only'),
-                       "businessQuality": check_business_answer(scenario.fixture, text, business.events)}}
+                       "businessQuality": quality}}
 
 
 async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None, advisory_judge=False):

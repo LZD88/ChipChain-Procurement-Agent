@@ -6,6 +6,7 @@ from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitM
 from agent.middlewares.context_injection import UserInfoInjectionMiddleware
 from agent.middlewares.preferences import UserPreferencesMiddleware
 from agent.middlewares.tool_error import ToolErrorMiddleware
+from agent.policies.safety_stock import SAFETY_STOCK_GUIDANCE
 from agent.request_routing import READ_ONLY_TOOLS
 from agent.schema import ProcurementContext
 
@@ -29,9 +30,10 @@ def create_lightweight_agent(precomputed, *, checkpointer, model=None, prompt_sn
     tools = {tool.name: tool for tool in [*precomputed.analyst_mcp_tools, *precomputed.order_mcp_tools]
              if tool.name in READ_ONLY_TOOLS}
     preference_middleware = [UserPreferencesMiddleware(preferences_storage)] if preferences_storage is not None else []
+    prompt = prompt_snapshot.prompt("lightweight") if prompt_snapshot else LIGHTWEIGHT_PROMPT
     return create_agent(
         model=model,
-        system_prompt=prompt_snapshot.prompt("lightweight") if prompt_snapshot else LIGHTWEIGHT_PROMPT,
+        system_prompt=prompt + "\n" + SAFETY_STOCK_GUIDANCE,
         tools=list(tools.values()),
         middleware=[
             ToolErrorMiddleware(), UserInfoInjectionMiddleware(include_preferences=False),

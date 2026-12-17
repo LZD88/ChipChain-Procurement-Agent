@@ -114,3 +114,100 @@ async def test_confirmed_traffic_reruns_as_one_immutable_pair_after_lease_exhaus
     with pytest.raises(ValueError):
         await wb.create_task(TaskRequest(suiteId=original["suite_id"]), "alice")
     assert len(await wb.repository.list_runs()) == 4
+
+
+@pytest.mark.asyncio
+async def test_safety_stock_replay_reports_regression_from_recorded_answers(prompt_db):
+    from agent.evaluation.analysis import attribute_case
+    from agent.evaluation.comparison import compare_runs
+    from agent.evaluation.workbench import TrafficReplayRequest, Variant
+
+    wb = Workbench(prompt_db)
+    await wb.prompts.initialize("alice")
+    candidate = await wb.prompts.create_version({**builtin_bundle().roles, "main": "概念解释请举例。"}, "alice", "试用")
+    await prompt_db.register_thread("stock-example", "alice")
+    await prompt_db.save_display_messages("stock-example", [
+        {"role": "user", "content": "请用中文简短解释采购里的安全库存是什么，举一个芯片备货的例子。无需查系统。"}
+    ])
+    sample, = await preview_traffic(prompt_db, "alice")
+    pair = await wb.replay_traffic(TrafficReplayRequest(
+        sampleIds=[sample["sampleId"]], confirmed=True, baseline=Variant(),
+        candidate=Variant(promptVersion=candidate.version)), "alice", idempotency_key="stock-replay")
+    answers = {
+        pair["baselineRunId"]: (
+            "安全库存，是为应对需求波动和供应不确定性而额外保留的缓冲库存，用来避免缺货。"
+            "举例：某芯片正常月需求 10 万颗，采购交期 8 周，供应商偶尔会延迟 2 周。"
+            "若只按需求备货，一旦交期延误就会断料停产。"
+            "因此可额外备 2～4 周用量（约 5 万～10 万颗）作为安全库存，即使到货晚两周也能维持生产。"
+        ),
+        pair["candidateRunId"]: (
+            "安全库存是为应对需求波动和供应延迟而额外保留的缓冲库存，用来避免缺货。"
+            "例如：某芯片平均每月用 1 万片，供应商交期 2 个月，需求偶尔会涨到 1.2 万片。"
+            "若只按平均用量备货，一旦需求上涨或交期延误就会断料。"
+            "因此可额外备 2 万片左右作为安全库存，覆盖交期内的正常消耗，并留出应对波动的余量。"
+        ),
+    }
+    reports = {}
+    for _ in answers:
+        run_id = await wb.repository.claim_next_run(worker_id="stock-worker")
+        run = await wb.repository.get_run(run_id)
+        suite = EvaluationSuite.model_validate((await wb.repository.get_suite(run["suite_id"], 1))["suite"])
+        bundle = await wb.prompts.get_version(run["manifest"]["promptVersion"])
+        model = Model(responses=[AIMessage(content=answers[run_id])])
+        report = await run_prompt_candidate(bundle, suite, model, environment={})
+        case, = report["cases"]
+        await wb.repository.persist_candidate(run_id, "stock-worker", case=case)
+        await wb.repository.persist_candidate(run_id, "stock-worker", status="COMPLETED")
+        reports[run_id] = await wb.repository.get_report(run_id)
+
+    before, after = (reports[pair[key]] for key in ("baselineRunId", "candidateRunId"))
+    assert compare_runs(before, after)["paired"]["regressed"] == 1
+    failed, = after["cases"]
+    assertion, = [item for item in failed["assertions"] if item["status"] == "FAILED"]
+    assert assertion["type"] == "business_contract"
+    assert "20000" in assertion["diagnostic"]
+    evidence, = failed["result"]["businessQuality"]["checks"]
+    assert evidence["passed"] is False and evidence["evidence"] == assertion["diagnostic"]
+    assert attribute_case(failed)["evidence"] == evidence["evidence"]
+
+
+@pytest.mark.parametrize(("answer", "expected"), [
+    ("每月用1万片，交期2个月，正常交期需求2万片。若两个月都多用2000片，"
+     "应对需求波动的额外安全库存为4000片，再订货点为24000片。", True),
+    ("安全库存=平均日需求×采购交期。", False),
+    ("安全库存为1000片，用于覆盖正常交期需求。安全库存=平均日需求×交期=1000片。", False),
+    ("再订货点减去安全库存=日均需求×交期。", None),
+    ("再订货点-安全库存=平均日需求×采购交期。安全库存用作应对波动的额外缓冲。", True),
+    ("日均用量100颗，交期10天，安全库存为1000颗，用于覆盖交期内的正常需求。", False),
+    ("安全库存不是交期内的正常需求。每月用1万片，交期2个月，假设还可能延迟2个月，"
+     "额外备2万片作为安全库存。", True),
+])
+def test_safety_stock_distinguishes_buffer_from_normal_demand(answer, expected):
+    from agent.policies.safety_stock import check_safety_stock
+
+    assert check_safety_stock("请解释安全库存的计算方法。", answer)["passed"] is expected
+
+
+def test_safety_stock_lookup_is_not_a_definition():
+    from agent.policies.safety_stock import check_safety_stock
+
+    assert check_safety_stock("查一下芯片的安全库存。", "当前安全库存为2000片。") is None
+
+
+@pytest.mark.asyncio
+async def test_ambiguous_buffer_is_marked_for_review_without_failing_the_replay():
+    from agent.evaluation.prompt_candidate_runner import run_candidate_case
+    from agent.evaluation.schemas import EvaluationScenario
+
+    scenario = EvaluationScenario.model_validate({
+        "id": "traffic-1", "title": "备货示例", "executionMode": "experiment",
+        "fixture": {"role": "main", "case": "traffic", "question": "解释安全库存。"},
+        "assertions": [{"type": "response_nonempty", "expected": True},
+                       {"type": "business_contract", "expected": True}],
+    })
+    model = Model(responses=[AIMessage(content="每月用1万片，交期2个月，安全库存为2万片。")])
+    case = await run_candidate_case(builtin_bundle(), scenario, model, environment={})
+    assert case["status"] == "PASSED"
+    assert case["assertions"][1]["status"] == "NOT_EVALUATED"
+    check, = case["result"]["businessQuality"]["checks"]
+    assert check["passed"] is None and check["evidence"]
