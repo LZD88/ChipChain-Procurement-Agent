@@ -127,6 +127,40 @@ async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db, monkeypatch)
 
 
 @pytest.mark.asyncio
+async def test_renew_canary_gate_keeps_samples_and_allows_promotion(prompt_db):
+    from test_prompt_canary_guard import add_samples
+
+    service = PromptReleaseService(prompt_db)
+    await service.initialize("alice")
+    version = await service.create_version({**builtin_bundle().roles, "main": "灰度续评"}, "alice", "续评")
+
+    async def passing_gate():
+        pair = await service.pair(version.version, "alice")
+        await complete_synthetic_pair(prompt_db, pair)
+        gate = await service.gate(pair["stableRunId"], pair["candidateRunId"], "alice")
+        assert gate["passed"]
+        return gate["gateId"]
+
+    old_gate = await passing_gate()
+    live = await service.transition("canary", "alice", expected_revision=1, idempotency_key="start", gateId=old_gate)
+    for cohort in ("stable", "canary"):
+        await add_samples(prompt_db, live["releaseId"], cohort, successes=20, durations=[1]*20, costs=[.01]*20)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("UPDATE prompt_release_gates SET expires_at=%s WHERE gate_id=%s",
+                          (now() - timedelta(seconds=1), old_gate))
+    with pytest.raises(ReleaseConflict):
+        await service.transition("promote", "alice", expected_revision=live["revision"], idempotency_key="stale")
+    new_gate = await passing_gate()
+    renewed = await service.transition("canary", "alice", expected_revision=live["revision"],
+                                       idempotency_key="renew", gateId=new_gate)
+    assert renewed["gateId"] == new_gate
+    assert (renewed["releaseId"], renewed["activatedAt"]) == (live["releaseId"], live["activatedAt"])
+    promoted = await service.transition("promote", "alice", expected_revision=renewed["revision"],
+                                        idempotency_key="promote")
+    assert promoted["stable"] == version.version
+
+
+@pytest.mark.asyncio
 async def test_expired_claim_cannot_write_or_renew(prompt_db):
     service = PromptReleaseService(prompt_db)
     await service.initialize("alice")

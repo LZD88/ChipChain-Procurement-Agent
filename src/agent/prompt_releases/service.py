@@ -178,8 +178,9 @@ class PromptReleaseService(PromptRepository):
                 if state.get("canary") and state["canary"] != candidate:
                     raise ReleaseConflict("已有试用版本，请先回滚")
                 if not state.get("canary"):
-                    state.update(releaseId=str(uuid4()), activatedAt=now().isoformat(), gateId=gate["gate_id"])
-                state.update(canary=candidate, percentage=percentage,
+                    state.update(releaseId=str(uuid4()), activatedAt=now().isoformat())
+                # Re-evaluation renews the evidence for this rollout without losing its samples.
+                state.update(canary=candidate, gateId=gate["gate_id"], percentage=percentage,
                     allowlist=sorted({u.lower() for u in parameters.get("allowlist", [])}), status="CANARY")
             elif action == "promote":
                 if not state.get("canary"):
