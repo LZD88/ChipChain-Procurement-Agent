@@ -177,6 +177,7 @@ async def test_safety_stock_replay_reports_regression_from_recorded_answers(prom
     ("安全库存=平均日需求×采购交期。", False),
     ("安全库存为1000片，用于覆盖正常交期需求。安全库存=平均日需求×交期=1000片。", False),
     ("再订货点减去安全库存=日均需求×交期。", None),
+    ("平均每月用1万片，交期2个月，安全库存为2万片，用于覆盖正常交期需求量以外的额外波动。", True),
     ("再订货点-安全库存=平均日需求×采购交期。安全库存用作应对波动的额外缓冲。", True),
     ("日均用量100颗，交期10天，安全库存为1000颗，用于覆盖交期内的正常需求。", False),
     ("安全库存不是交期内的正常需求。每月用1万片，交期2个月，假设还可能延迟2个月，"
@@ -195,7 +196,8 @@ def test_safety_stock_lookup_is_not_a_definition():
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_buffer_is_marked_for_review_without_failing_the_replay():
+@pytest.mark.parametrize("interrupted", [False, True])
+async def test_safety_stock_review_requires_a_final_answer(interrupted):
     from agent.evaluation.prompt_candidate_runner import run_candidate_case
     from agent.evaluation.schemas import EvaluationScenario
 
@@ -205,9 +207,25 @@ async def test_ambiguous_buffer_is_marked_for_review_without_failing_the_replay(
         "assertions": [{"type": "response_nonempty", "expected": True},
                        {"type": "business_contract", "expected": True}],
     })
-    model = Model(responses=[AIMessage(content="每月用1万片，交期2个月，安全库存为2万片。")])
+    if interrupted:
+        model = Model(responses=[
+            AIMessage(content="安全库存=平均日需求×交期。", tool_calls=[{
+                "name": "task", "id": "delegate", "args": {"subagent_type": "procurement-order", "description": "核实数量"},
+            }]),
+            AIMessage(content="", tool_calls=[{
+                "name": "request_order_info", "id": "missing",
+                "args": {"missing_fields": "数量", "collected_data": "芯片"},
+            }]),
+        ])
+    else:
+        model = Model(responses=[AIMessage(content="每月用1万片，交期2个月，安全库存为2万片。")])
     case = await run_candidate_case(builtin_bundle(), scenario, model, environment={})
-    assert case["status"] == "PASSED"
+    if interrupted:
+        assert case["result"]["interrupted"] and not case["result"]["output"]
+        assert case["status"] == "FAILED" and case["assertions"][0]["status"] == "FAILED"
+    else:
+        assert case["status"] == "PASSED"
     assert case["assertions"][1]["status"] == "NOT_EVALUATED"
+    assert case["result"]["businessQuality"]["pending"] == 1
     check, = case["result"]["businessQuality"]["checks"]
     assert check["passed"] is None and check["evidence"]

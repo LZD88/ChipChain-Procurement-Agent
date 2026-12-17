@@ -283,7 +283,11 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
     stock_check = None
     if scenario.fixture["case"] == "traffic":
         # Do not grade intermediate reasoning or tool requests as the final answer.
-        final = messages[-1].text if messages and messages[-1].type == "ai" else ""
+        last = messages[-1] if messages else None
+        final = ""
+        if (not interrupted and last is not None and last.type == "ai"
+                and not last.tool_calls and not last.invalid_tool_calls):
+            final = last.text
         stock_check = check_safety_stock(scenario.fixture["question"], final)
         if stock_check:
             text = final
@@ -369,6 +373,7 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
         quality["status"] = "CHECKED"
         quality["total"] += 1
         quality["passed"] += int(stock_check["passed"] is True)
+        quality["pending"] = int(stock_check["passed"] is None)
     return {"status": "PASSED" if all(a["status"] in {"PASSED", "NOT_EVALUATED"} for a in assertions) else "FAILED",
             "assertions": assertions, "durationMs": (time.perf_counter() - started) * 1000,
             "result": {"rolesExecuted": sorted(trace.roles), "toolCalls": trace.tools, "requestedTools": trace.requested,

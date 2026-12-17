@@ -28,7 +28,7 @@ _FORMULA = re.compile(
 # A buffer can equal the normal requirement by coincidence. Require an explicit purpose, too.
 _COVERAGE = re.compile(
     rf"(?:{_SUBJECT}[为是=:]?|(?:额外)?备(?:货)?){_QUANTITY}(?:左右)?(?:作为安全库存)?"
-    rf",?(?:用来|用于|以)?覆盖{_NORMAL}"
+    rf",?(?:用来|用于|以)?覆盖{_NORMAL}(?=$|,|并)"
 )
 
 
@@ -82,6 +82,6 @@ def check_safety_stock(question: str, answer: str) -> dict | None:
                 return result(False, f"{normal}。回答把这部分正常消耗算作安全库存。")
             uncertain_claim = True
     if (not uncertain_claim and "安全库存" in text and re.search(r"波动|延迟|延误|不确定", text)
-            and re.search(r"额外|缓冲", text) and not re.search(r"不(?:是|属于|是为)[^。!;?]{0,16}(?:额外|缓冲)", text)):
+            and re.search(r"额外|缓冲", text) and not re.search(r"不(?:是|属于)[^。!;?]{0,16}(?:额外|缓冲)", text)):
         return result(True, "回答说明了应对波动或延误的额外缓冲。")
     return result(None, "现有信息不足以核对正常需求和额外缓冲，请人工复核。")
