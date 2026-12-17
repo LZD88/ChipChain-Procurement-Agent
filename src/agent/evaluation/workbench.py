@@ -281,6 +281,24 @@ class Workbench:
                 await cur.execute("SELECT r.run_id FROM evaluation_failure_replays f JOIN evaluation_runs r ON r.run_id=f.run_id WHERE f.failure_id=%s AND r.status IN ('QUEUED','RUNNING') LIMIT 1", (failure_id,))
                 if await cur.fetchone():
                     raise EvaluationConflictError("该案例已有重跑任务，请等待完成或取消后再试")
+            if operation == "traffic":
+                # Record consent with the pair. Never make this snapshot a general-purpose suite.
+                suite = manifests[0]
+                review = {"category": "general", "difficulty": "medium", "source": "traffic",
+                          "purpose": "regression", "state": "REVIEWED", "replayOnly": True}
+                await cur.execute(
+                    "INSERT INTO evaluation_suite_governance "
+                    "(suite_id,version,metadata_json,revision,updated_by,updated_at) "
+                    "VALUES(%s,%s,%s,1,%s,UTC_TIMESTAMP(6)) ON DUPLICATE KEY UPDATE revision=revision",
+                    (suite.suiteId, suite.suiteVersion, json.dumps(review), actor),
+                )
+                await cur.execute(
+                    "SELECT metadata_json FROM evaluation_suite_governance WHERE suite_id=%s AND version=%s FOR UPDATE",
+                    (suite.suiteId, suite.suiteVersion),
+                )
+                from agent.evaluation.quality_loop import decode
+                if decode((await cur.fetchone())["metadata_json"]) != review:
+                    raise EvaluationConflictError("回放快照的审核状态已变化，请重新确认问题")
             # Pair admission and failure-to-replay links commit with queued runs.
             for index, manifest in enumerate(manifests):
                 run_id = str(uuid4())
@@ -464,7 +482,11 @@ class Workbench:
             from agent.evaluation.quality_loop import ensure_executable, governance
 
             info = await governance(self.storage, manifest.suiteId, manifest.suiteVersion)
-            await ensure_executable(self.storage, manifest.suiteId, manifest.suiteVersion, info["purpose"])
+            await ensure_executable(
+                self.storage, manifest.suiteId, manifest.suiteVersion, info["purpose"],
+                paired_replay=(manifest.executionMode == "experiment" and bool(manifest.experimentId)
+                               and manifest.fixtureVersion == "traffic-v1" and manifest.environment == "isolated-test"),
+            )
         return manifest
 
     async def capture(self, request, actor):

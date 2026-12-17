@@ -69,3 +69,48 @@ async def test_preview_consent_scope_and_isolated_pair(prompt_db, monkeypatch):
             assert saved["result"]["output"] == bundle.version
         detail = (await client.get(endpoint + "/" + result.json()["experimentId"])).json()
         assert detail["comparison"]["paired"]["pairedCount"] == 1
+
+@pytest.mark.asyncio
+async def test_confirmed_traffic_reruns_as_one_immutable_pair_after_lease_exhaustion(prompt_db, monkeypatch):
+    from test_evaluation_lease_rerun import exhaust
+    from agent.evaluation.workbench import TaskRequest, TrafficReplayRequest, Variant
+
+    wb = Workbench(prompt_db)
+    await wb.prompts.initialize("alice")
+    candidate = await wb.prompts.create_version({**builtin_bundle().roles, "main": "简答。"}, "alice", "试用")
+    await prompt_db.register_thread("traffic-rerun", "alice")
+    await prompt_db.save_display_messages("traffic-rerun", [{"role":"user", "content":"什么是交期？"}])
+    sample, = await preview_traffic(prompt_db, "alice")
+    pair = await wb.replay_traffic(TrafficReplayRequest(
+        sampleIds=[sample["sampleId"]], confirmed=True, baseline=Variant(),
+        candidate=Variant(promptVersion=candidate.version)), "alice", idempotency_key="create-traffic")
+    await wb.repository.request_cancel(pair["baselineRunId"])
+    source = pair["candidateRunId"]
+    await exhaust(wb.repository, source)
+    original = await wb.repository.get_run(source)
+    app = FastAPI()
+    app.include_router(evaluations.router, prefix="/api")
+    app.dependency_overrides[require_user] = lambda: "alice"
+    monkeypatch.setattr(evaluations, "mysql_storage", prompt_db)
+    path = f"/api/evaluations/runs/{source}/rerun"
+    headers = {"X-Requested-With":"DeepAgent", "Idempotency-Key":"rerun-traffic"}
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.post(path, headers=headers)).status_code == 403
+        await prompt_db.grant_capability("alice", EVALUATION_MAINTAIN)
+        first = await client.post(path, headers=headers)
+        assert first.status_code == 202, first.text
+        retry = first.json()
+        assert (await client.post(path, headers=headers)).json() == retry
+        assert retry["experimentId"] != pair["experimentId"]
+        detail = (await client.get("/api/evaluations/experiments/" + retry["experimentId"])).json()
+        assert detail["arms"]["candidate"]["runId"] == retry["runId"]
+        for arm in ("baseline", "candidate"):
+            run = detail["arms"][arm]
+            before = await wb.repository.get_run(pair[arm + "RunId"])
+            assert run["status"] == "QUEUED" and run["runId"] != before["run_id"]
+            assert run["manifest"]["suiteFingerprint"] == original["manifest"]["suiteFingerprint"]
+            assert run["manifest"]["promptVersion"] == before["manifest"]["promptVersion"]
+    assert (await wb.repository.get_run(source))["status"] == "FAILED"
+    with pytest.raises(ValueError):
+        await wb.create_task(TaskRequest(suiteId=original["suite_id"]), "alice")
+    assert len(await wb.repository.list_runs()) == 4

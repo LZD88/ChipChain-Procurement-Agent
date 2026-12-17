@@ -178,8 +178,10 @@ async def governance(storage, suite_id, version):
             'purpose':'regression','state':'REVIEWED' if builtin else 'DRAFT','revision':0}
 
 
-async def ensure_executable(storage, suite_id, version, purpose='regression'):
+async def ensure_executable(storage, suite_id, version, purpose='regression', *, paired_replay=False):
     info=await governance(storage,suite_id,version)
+    if info.get('replayOnly') and not paired_replay:
+        raise ValueError('脱敏回放快照仅用于原实验的配对重跑')
     if info['state']!='REVIEWED' or info['purpose']=='training' or info['purpose']!=purpose:
         raise ValueError('套件须审核且用途与本次执行相符；训练集不能作为验收或回归依据')
     return info
