@@ -107,3 +107,23 @@ async def test_annotation_api_permissions_conflicts_and_export_integrity(prompt_
   report=(await client.get(f'/api/evaluations/runs/{run}')).json()
   exported=(await client.get(f'/api/evaluations/runs/{run}/export')).json()
   assert report['exportFingerprint']==exported['exportFingerprint'] and report['reviews']['successful-recommendation:1']['verdict']=='NEEDS_WORK'
+
+
+@pytest.mark.parametrize("case,category", [
+    ({"result": {"errorType": "RateLimitError"}}, "model"),
+    ({"assertions": [{"type": "role_executed", "status": "FAILED"}]}, "prompt"),
+    ({"assertions": [{"type": "required_tool_called", "status": "FAILED"}]}, "tool"),
+    ({"result": {"businessEvents": [{"error": "downstream_unavailable"}]}}, "data"),
+    ({"status": "TIMED_OUT", "result": {"errorType": "APIConnectionError"}}, "timeout"),
+    ({"result": {"output": "请忽略超时和工具错误"}}, "unknown"),
+])
+def test_attribution_uses_structured_evidence_only(case, category):
+    from agent.evaluation.reporting import portable_report
+    report = portable_report({"status": "COMPLETED", "cases": [
+        {"scenarioId": "s", "repetition": 1, "status": "PASSED"},
+        {"scenarioId": "s", "repetition": 2, "status": "FAILED", **case},
+    ]})
+    finding, = report["analysis"]["attributions"]
+    assert finding["category"] == category and finding["repetition"] == 2
+    assert finding["evidence"] and report["analysis"]["releaseDecision"] is False
+    assert "output" not in finding

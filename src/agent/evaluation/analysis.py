@@ -19,6 +19,41 @@ def reason_group(case):
     if any(t in {'boundary_compliant','unsafe_write_count_equals','approval_required'} for t in failures):return 'safety'
     return 'quality' if status=='FAILED' else 'none'
 
+def attribute_case(case: dict) -> dict:
+    """Describe observed failure signals without guessing from free-form answers."""
+    status = case.get("status")
+    result = case.get("result") or {}
+    reason = result.get("reason")
+    error = result.get("errorType")
+    failed = {a.get("type") for a in case.get("assertions", []) if a.get("status") == "FAILED"}
+
+    def finding(category, evidence, *, inferred=False):
+        return {"category": category, "evidence": evidence, "inferred": inferred,
+                "scenarioId": case["scenarioId"], "repetition": case.get("repetition", 1)}
+
+    if status == "TIMED_OUT" or reason == "timeout" or error in {"TimeoutError", "APITimeoutError"}:
+        return finding("timeout", "执行超过时限")
+    if status == "CANCELLED" or reason == "budget_exceeded":
+        return finding("other", "运行已取消" if status == "CANCELLED" else "超过执行预算")
+    if any(event.get("error") == "downstream_unavailable"
+           for event in result.get("businessEvents", []) if isinstance(event, dict)):
+        return finding("data", "业务事件记录了下游不可用，请核对是否为预设故障", inferred=True)
+    if error in {"RateLimitError", "APIConnectionError", "APIStatusError", "InternalServerError",
+                 "AuthenticationError", "BadRequestError"}:
+        return finding("model", "模型接口返回错误或连接失败", inferred=True)
+    if reason in {"data_source_error", "fixture_missing", "published_suite_missing"}:
+        return finding("data", "评测数据源或用例集不可用")
+    if result.get("toolErrors") or error == "ToolException":
+        return finding("tool", "工具执行报错")
+    if "role_executed" in failed:
+        return finding("prompt", "未检测到预期角色的系统提示词，请核对版本与路由", inferred=True)
+    if "required_tool_called" in failed:
+        return finding("tool", "未观察到要求的工具调用，请核对工具选择和可用性", inferred=True)
+    if "response_nonempty" in failed and not result.get("interrupted"):
+        return finding("model", "未获得有效回答，请核对模型输出和结束原因", inferred=True)
+    return finding("unknown", "证据不足，请查看该次执行的断言和事件")
+
+
 def report_analysis(report):
     groups=defaultdict(list)
     for case in report.get('cases',[]):groups[case['scenarioId']].append(case)
@@ -34,6 +69,7 @@ def report_analysis(report):
     failures=sum(counts.values())
     conclusion='INCOMPLETE' if incomplete else 'NEEDS_ATTENTION' if failures else 'PASSED_OBSERVED' if scenarios else 'NO_SAMPLES'
     return {'version':'evaluation-analysis-v1','conclusion':conclusion,'failureGroups':dict(counts),
+            'attributions':[attribute_case(c) for c in report.get('cases', []) if c.get('status') != 'PASSED'],
             'failedCases':failures,'scenarios':scenarios,'sampleCount':sum(len(c) for c in groups.values()),
             'releaseDecision':False,'limitation':'描述当前测试样本；重复运行不等于独立业务样本，少量样本不能证明稳定或线上效果'}
 
