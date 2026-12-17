@@ -57,6 +57,44 @@ async def test_capture_actual_rule_failure_then_replay_after_fix(prompt_db):
 
 
 @pytest.mark.asyncio
+async def test_failure_list_batches_latest_replays(prompt_db, monkeypatch):
+    import aiomysql
+    from agent.evaluation.online_failures import OnlineCaptureRequest, capture_online_failure, record_online_failure
+
+    wb = Workbench(prompt_db)
+    await wb.prompts.initialize("alice")
+    queued = {}
+    for i in range(10):
+        request_id = str(uuid4())
+        await record_online_failure(prompt_db, request_id=request_id, owner="alice", thread_id="source",
+                                    question=f"查询库存 {i}", route="lightweight", prompt_version="builtin-v1")
+        body = OnlineCaptureRequest(requestId=request_id, scenarioId="light-read", title=f"case {i}")
+        failure_id = (await capture_online_failure(wb, body, "alice"))["failureId"]
+        queued[failure_id] = (await wb.replay(failure_id, Variant(), "alice"))["runId"]
+
+    queries = 0
+    execute = aiomysql.Cursor.execute
+
+    async def counted(cursor, statement, *args, **kwargs):
+        nonlocal queries
+        queries += 1
+        return await execute(cursor, statement, *args, **kwargs)
+
+    monkeypatch.setattr(aiomysql.Cursor, "execute", counted)
+    counts = []
+    for size in (1, 5, 10):
+        queries = 0
+        rows = await wb.failures(size=size)
+        counts.append(queries)
+        assert len(rows) == size
+        for row in rows:
+            assert row["latestRunId"] == queued[row["failure_id"]]
+            assert row["state"] == "REPLAYING" and row["triage"] == {"revision": 0}
+    print("failure list query counts (1/5/10):", counts)
+    assert 0 < min(counts) and max(counts) <= 4, counts
+
+
+@pytest.mark.asyncio
 async def test_experiment_atomic_pair_fences_and_release_exclusion(prompt_db):
     wb = Workbench(prompt_db)
     await wb.prompts.initialize("alice")

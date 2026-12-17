@@ -469,23 +469,67 @@ class Workbench:
         return {"failureId": failure_id, "runId": ids[0], "status": "QUEUED"}
 
     async def failures(self, *, page=1, size=20):
-        async with self.storage.cursor() as cur:
-            await cur.execute("SELECT failure_id,title,source_run_id,scenario_id,repetition,created_by,created_at FROM evaluation_failures ORDER BY created_at DESC,failure_id LIMIT %s OFFSET %s", (size, (page - 1) * size))
+        from agent.evaluation.triage import annotation_data
+
+        async with self.storage.cursor(transaction=True) as cur:
+            await cur.execute("""
+                SELECT f.failure_id,f.title,f.source_run_id,f.scenario_id,f.repetition,f.created_by,f.created_at,
+                       a.annotation_json,a.revision,a.updated_by,a.updated_at
+                FROM evaluation_failures f
+                LEFT JOIN evaluation_annotations a ON a.resource_key=CONCAT('failure:',f.failure_id)
+                ORDER BY f.created_at DESC,f.failure_id LIMIT %s OFFSET %s
+            """, (size, (page - 1) * size))
             rows = list(await cur.fetchall())
+            if not rows:
+                return []
             for row in rows:
-                await cur.execute("SELECT run_id FROM evaluation_failure_replays WHERE failure_id=%s ORDER BY replay_id DESC LIMIT 1", (row["failure_id"],))
-                latest = await cur.fetchone()
-                report = await self.repository.get_report(latest["run_id"]) if latest else None
-                state = "OPEN"
-                if report:
-                    expected = report["manifest"]["repetitionCount"]
-                    cases = report["cases"]
-                    resolved = (report["status"] == "COMPLETED" and len(cases) == expected and all(c["status"] == "PASSED" and c["assertions"] and all(a["status"] == "PASSED" for a in c["assertions"]) for c in cases))
-                    state = "RESOLVED" if resolved else "REPLAYING" if report["status"] in {"QUEUED", "RUNNING"} else "OPEN"
-                row.update(state=state, latestRunId=latest["run_id"] if latest else None, latestStatus=report["status"] if report else None)
-        from agent.evaluation.triage import annotation
+                fields = {key: row.pop(key) for key in ("annotation_json", "revision", "updated_by", "updated_at")}
+                row.update(state="OPEN", latestRunId=None, latestStatus=None,
+                           triage=annotation_data(fields if fields["revision"] is not None else None))
+
+            # Only read the latest replay for the visible failures, never the full reports.
+            ids = tuple(row["failure_id"] for row in rows)
+            await cur.execute("""
+                SELECT p.failure_id,r.run_id,r.status,r.manifest_json->>'$.repetitionCount' AS expected
+                FROM (
+                    SELECT failure_id,MAX(replay_id) AS replay_id FROM evaluation_failure_replays
+                    WHERE failure_id IN %s GROUP BY failure_id
+                ) latest
+                JOIN evaluation_failure_replays p ON p.replay_id=latest.replay_id
+                JOIN evaluation_runs r ON r.run_id=p.run_id
+            """, (ids,))
+            replays = {r["failure_id"]: r for r in await cur.fetchall()}
+            completed = tuple(r["run_id"] for r in replays.values() if r["status"] == "COMPLETED")
+            passed = {}
+            if completed:
+                # Missing assertions, stale attempts and incomplete repetitions cannot resolve a failure.
+                await cur.execute("""
+                    SELECT c.run_id,c.scenario_id,c.repetition,c.status,COUNT(a.assertion_index) AS assertions,
+                           SUM(a.status='PASSED') AS succeeded
+                    FROM evaluation_cases c
+                    JOIN evaluation_runs r ON r.run_id=c.run_id AND r.execution_generation=c.execution_generation
+                    LEFT JOIN evaluation_assertion_results a ON a.run_id=c.run_id
+                        AND a.execution_generation=c.execution_generation
+                        AND a.scenario_id=c.scenario_id AND a.repetition=c.repetition
+                    WHERE c.run_id IN %s AND r.retry_not_before IS NULL
+                    GROUP BY c.run_id,c.scenario_id,c.repetition,c.status
+                """, (completed,))
+                for case in await cur.fetchall():
+                    ok = (case["status"] == "PASSED" and case["assertions"] > 0
+                          and case["succeeded"] == case["assertions"])
+                    passed.setdefault(case["run_id"], []).append(ok)
+
         for row in rows:
-            row['triage']=await annotation(self.storage,'failure:'+row['failure_id'])
+            replay = replays.get(row["failure_id"])
+            if replay is None:
+                continue
+            row.update(latestRunId=replay["run_id"], latestStatus=replay["status"])
+            if replay["status"] in {"RUNNING", "QUEUED"}:
+                row["state"] = "REPLAYING"
+            elif replay["status"] == "COMPLETED":
+                results = passed.get(replay["run_id"], [])
+                if results and len(results) == int(replay["expected"]) and all(results):
+                    row["state"] = "RESOLVED"
         return rows
 
 

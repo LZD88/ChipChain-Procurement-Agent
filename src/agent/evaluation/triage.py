@@ -32,6 +32,10 @@ class ReviewUpdate(BaseModel):
 async def annotation(storage,key):
  async with storage.cursor() as cur:
   await cur.execute('SELECT annotation_json,revision,updated_by,updated_at FROM evaluation_annotations WHERE resource_key=%s',(key,));row=await cur.fetchone()
+ return annotation_data(row)
+
+
+def annotation_data(row):
  if not row:return {'revision':0}
  data=json.loads(row['annotation_json']) if isinstance(row['annotation_json'],str) else row['annotation_json']
  return {**data,'revision':row['revision'],'updatedBy':row['updated_by'],'updatedAt':row['updated_at']}
