@@ -127,21 +127,22 @@ async def test_full_lifecycle_and_fenced_frozen_evidence(prompt_db, monkeypatch)
 
 
 @pytest.mark.asyncio
-async def test_renew_canary_gate_keeps_samples_and_allows_promotion(prompt_db):
+@pytest.mark.parametrize("renew_first", [True, False], ids=["adjust-canary", "direct-promotion"])
+async def test_renew_canary_gate_keeps_samples_and_allows_promotion(prompt_db, renew_first):
     from test_prompt_canary_guard import add_samples
 
     service = PromptReleaseService(prompt_db)
     await service.initialize("alice")
     version = await service.create_version({**builtin_bundle().roles, "main": "灰度续评"}, "alice", "续评")
 
-    async def passing_gate():
-        pair = await service.pair(version.version, "alice")
+    async def passing_gate(candidate):
+        pair = await service.pair(candidate.version, "alice")
         await complete_synthetic_pair(prompt_db, pair)
         gate = await service.gate(pair["stableRunId"], pair["candidateRunId"], "alice")
         assert gate["passed"]
         return gate["gateId"]
 
-    old_gate = await passing_gate()
+    old_gate = await passing_gate(version)
     live = await service.transition("canary", "alice", expected_revision=1, idempotency_key="start", gateId=old_gate)
     for cohort in ("stable", "canary"):
         await add_samples(prompt_db, live["releaseId"], cohort, successes=20, durations=[1]*20, costs=[.01]*20)
@@ -150,14 +151,23 @@ async def test_renew_canary_gate_keeps_samples_and_allows_promotion(prompt_db):
                           (now() - timedelta(seconds=1), old_gate))
     with pytest.raises(ReleaseConflict):
         await service.transition("promote", "alice", expected_revision=live["revision"], idempotency_key="stale")
-    new_gate = await passing_gate()
-    renewed = await service.transition("canary", "alice", expected_revision=live["revision"],
-                                       idempotency_key="renew", gateId=new_gate)
-    assert renewed["gateId"] == new_gate
-    assert (renewed["releaseId"], renewed["activatedAt"]) == (live["releaseId"], live["activatedAt"])
-    promoted = await service.transition("promote", "alice", expected_revision=renewed["revision"],
-                                        idempotency_key="promote")
-    assert promoted["stable"] == version.version
+    new_gate = await passing_gate(version)
+    if renew_first:
+        renewed = await service.transition("canary", "alice", expected_revision=live["revision"],
+                                           idempotency_key="renew", gateId=new_gate)
+        assert renewed["gateId"] == new_gate
+        assert (renewed["releaseId"], renewed["activatedAt"]) == (live["releaseId"], live["activatedAt"])
+        promoted = await service.transition("promote", "alice", expected_revision=renewed["revision"],
+                                            idempotency_key="promote")
+    else:
+        other = await service.create_version({**builtin_bundle().roles, "main": "另一版本"}, "alice", "未试用")
+        foreign_gate = await passing_gate(other)
+        with pytest.raises(ReleaseConflict):
+            await service.transition("promote", "alice", expected_revision=live["revision"],
+                                     idempotency_key="other", gateId=foreign_gate)
+        promoted = await service.transition("promote", "alice", expected_revision=live["revision"],
+                                            idempotency_key="promote", gateId=new_gate)
+    assert promoted["stable"] == version.version and promoted["gateId"] == new_gate
 
 
 @pytest.mark.asyncio

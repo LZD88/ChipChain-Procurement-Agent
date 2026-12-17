@@ -185,7 +185,11 @@ class PromptReleaseService(PromptRepository):
             elif action == "promote":
                 if not state.get("canary"):
                     raise ReleaseConflict("当前没有试用版本")
-                await self.validate_gate(state["gateId"], state, cur=cur)
+                gate_id = parameters.get("gateId")
+                gate = await self.validate_gate(state["gateId"] if gate_id is None else gate_id, state, cur=cur)
+                if gate["candidate_version"] != state["canary"]:
+                    raise ReleaseConflict("门禁与当前试用版本不匹配，请选择正在试用的版本")
+                state["gateId"] = gate["gate_id"]
                 minimum = promotion_policy.min_samples
                 observations = await self.observations(
                     hours=promotion_policy.window_hours, release_id=state["releaseId"]
