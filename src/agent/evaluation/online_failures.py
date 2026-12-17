@@ -62,17 +62,41 @@ async def record_online_failure(storage, *, request_id, owner, thread_id, questi
             (request_id, owner, thread_id, json.dumps(snapshot, ensure_ascii=False)))
 
 
-async def list_online_failures(storage, actor, *, page=1, size=50):
-    async with storage.cursor() as cur:
-        await cur.execute("""
+async def list_online_failures(storage, actor, *, page=1, size=50, pending=False, q=""):
+    result = await online_failure_page(storage, actor, page=page, size=size, pending=pending, q=q)
+    return result["items"]
+
+
+async def online_failure_page(storage, actor, *, page=1, size=50, pending=False, q=""):
+    # Filter before pagination, including interrupted imports that have no captured failure yet.
+    where = "o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY"
+    args = [actor]
+    if pending:
+        where += """
+            AND (o.source_run_id IS NOT NULL OR COALESCE(o.snapshot_json->>'$.draft.state','PENDING')='PENDING')
+            AND NOT EXISTS (SELECT 1 FROM evaluation_failures f
+                            WHERE f.source_run_id=o.source_run_id AND f.repetition=1)
+        """
+    if q.strip():
+        where += """
+            AND (LOCATE(LOWER(%s), LOWER(o.snapshot_json->>'$.question')) > 0
+                 OR LOCATE(LOWER(%s), LOWER(o.request_id)) > 0)
+        """
+        args.extend([q.strip(), q.strip()])
+    async with storage.cursor(transaction=True) as cur:
+        await cur.execute("SELECT COUNT(*) AS total FROM evaluation_online_failures o WHERE " + where, args)
+        total = (await cur.fetchone())["total"]
+        if pending:
+            page = min(page, max(1, (total + size - 1) // size))
+        await cur.execute(f"""
             SELECT o.request_id,o.thread_id,o.snapshot_json,o.created_at,o.source_run_id,
                    (SELECT MIN(f.failure_id) FROM evaluation_failures f
                     WHERE f.source_run_id=o.source_run_id AND f.repetition=1) AS failure_id
             FROM evaluation_online_failures o
-            WHERE o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
+            WHERE {where}
             ORDER BY (failure_id IS NULL AND COALESCE(o.snapshot_json->>'$.draft.state','PENDING') <> 'REJECTED') DESC,
                      o.created_at DESC,o.request_id DESC LIMIT %s OFFSET %s
-        """, (actor, size, (page - 1) * size))
+        """, (*args, size, (page - 1) * size))
         rows = list(await cur.fetchall())
     for row in rows:
         value = row.pop("snapshot_json")
@@ -84,7 +108,25 @@ async def list_online_failures(storage, actor, *, page=1, size=50):
             snapshot["draft"]["state"] = "APPROVED"
         elif row["source_run_id"]:
             snapshot["draft"]["state"] = "IMPORTING"
-    return rows
+    return {"items": rows, "total": total, "page": page, "size": size}
+
+
+async def purge_expired_drafts(storage, *, retention_days, limit):
+    # Do not lock the full inbox when looking for expired entries. Only the temporary
+    # source rows are removed, never captured regression cases, runs or audit records.
+    async with storage.cursor(transaction=True) as cur:
+        await cur.execute("""
+            SELECT request_id FROM evaluation_online_failures
+            WHERE created_at<=UTC_TIMESTAMP()-INTERVAL %s DAY ORDER BY created_at,request_id LIMIT %s
+        """, (retention_days, limit))
+        ids = tuple(r["request_id"] for r in await cur.fetchall())
+        if not ids:
+            return 0
+        await cur.execute("""
+            DELETE FROM evaluation_online_failures
+            WHERE request_id IN %s AND created_at<=UTC_TIMESTAMP()-INTERVAL %s DAY
+        """, (ids, retention_days))
+        return cur.rowcount
 
 
 async def reject_online_draft(storage, request_id, actor):

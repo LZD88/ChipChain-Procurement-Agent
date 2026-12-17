@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from functools import partial
 import logging
 import os
 
 from prometheus_client import Counter
 
 from agent.chat_runs import ChatRunRepository
+from agent.evaluation.online_failures import purge_expired_drafts
 from agent.decision_repository import DecisionRepository
 
 
@@ -58,16 +60,17 @@ class RetentionMaintenance:
         self.task: asyncio.Task | None = None
 
     async def run_once(self) -> dict[str, int]:
-        decisions = await self._drain("decisions", self.decisions.purge_expired, "decision_days")
-        chat_runs = await self._drain("chat_runs", self.chat_runs.purge_terminal, "chat_run_days")
-        return {"decisions": decisions, "chat_runs": chat_runs}
+        decisions = await self._drain("decisions", self.decisions.purge_expired, self.settings.decision_days)
+        chat_runs = await self._drain("chat_runs", self.chat_runs.purge_terminal, self.settings.chat_run_days)
+        drafts = await self._drain("online_drafts", partial(purge_expired_drafts, self.storage), 30)
+        return {"decisions": decisions, "chat_runs": chat_runs, "online_drafts": drafts}
 
-    async def _drain(self, kind: str, action, days_field: str) -> int:
+    async def _drain(self, kind: str, action, retention_days: int) -> int:
         total = 0
         try:
             for _ in range(self.settings.max_batches):
                 count = await action(
-                    retention_days=getattr(self.settings, days_field), limit=self.settings.batch_size,
+                    retention_days=retention_days, limit=self.settings.batch_size,
                 )
                 if kind == "decisions":
                     count = len(count)
