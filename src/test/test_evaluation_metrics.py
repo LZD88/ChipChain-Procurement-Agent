@@ -74,3 +74,30 @@ def test_pending_business_check_is_neither_a_pass_nor_a_failure():
     analysis = portable_report({**report, "cases": [failed, passed]})["analysis"]
     assert (analysis["pendingCount"], analysis["failedCases"]) == (0, 1)
     assert pending["status"] == "PASSED"
+
+
+def test_infrastructure_errors_do_not_look_like_faster_answers():
+    from agent.evaluation.comparison import compare_runs, evaluate_regression_gates
+    from agent.evaluation.workbench import experiment_summary
+
+    def run(status, duration):
+        return {"status": "COMPLETED", "runId": "pair", "manifest": {},
+                "metrics": [{"name": "latency_distribution", "value": {"p95": duration}}],
+                "cases": [{"scenarioId": "one", "durationMs": duration, "status": status}]}
+
+    before, after = run("PASSED", 4300), run("DEPENDENCY_ERROR", 150)
+    comparison = compare_runs(before, after)
+    pair = comparison["paired"]
+    assert (pair["latencyPairs"], pair["latencyMeanDeltaMs"], pair["regressed"]) == (0, None, 0)
+    assert pair["executionErrorPairs"] == 1
+    assert not evaluate_regression_gates(comparison, {})["passed"]
+    assert experiment_summary(after)["metrics"][0]["value"] is None
+    mixed = run("TIMED_OUT", 60000)
+    mixed["cases"].extend([*before["cases"], *after["cases"], *run("PASSED", -1)["cases"]])
+    measured = by_name(calculate_metrics(mixed), "latency_distribution")
+    assert measured["value"]["p95"] == 4300 and measured["denominator"] == 1
+    assert (measured["excluded"], sum(measured["exclusionReasons"].values())) == (3, 3)
+    pending = run("PASSED", 1700)
+    pending["cases"][0]["assertions"] = [{"type": "business_contract", "status": "NOT_EVALUATED"}]
+    assert experiment_summary(pending)["quality"] is None
+    assert compare_runs(after, pending)["paired"]["improved"] == 0

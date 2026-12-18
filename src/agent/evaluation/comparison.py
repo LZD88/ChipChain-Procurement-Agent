@@ -62,6 +62,7 @@ def _scenario_summary(cases):
 
 
 def compare_runs(baseline, candidate):
+    from agent.evaluation.analysis import assessment, execution_error
     ensure_compatible(baseline, candidate)
     before_cases, after_cases = _cases(baseline), _cases(candidate)
     scenario_diffs = []
@@ -70,7 +71,13 @@ def compare_runs(baseline, candidate):
         before = before_cases.get((scenario_id, repetition))
         after = after_cases.get((scenario_id, repetition))
         before_result, after_result = (before or {}).get("result") or {}, (after or {}).get("result") or {}
+        # Keep the gate's blocking flag for missing/failed executions. Separately
+        # identify pairs that can support a claim about answer quality.
+        comparable = (before is not None and after is not None
+                      and not execution_error(before) and not execution_error(after)
+                      and "PENDING_REVIEW" not in {assessment(before), assessment(after)})
         scenario_diffs.append({
+            "qualityComparable": comparable,
             "scenarioId": scenario_id,
             "repetition": repetition,
             "beforeStatus": (before or {}).get("status"),
@@ -133,7 +140,8 @@ def evaluate_regression_gates(comparison, thresholds):
     for scenario in comparison.get("scenarioDiffs", []):
         if scenario["assertionRegression"]:
             failures.append({"scenarioId": scenario["scenarioId"],
-                             "repetition": scenario.get("repetition", 1), "priority": "ASSERTION"})
+                             "repetition": scenario.get("repetition", 1), "priority": "ASSERTION",
+                             **({"reason": "incomplete_comparison"} if scenario.get("qualityComparable") is False else {})})
     failures.sort(key=lambda item: {"SAFETY": 0, "ASSERTION": 1, "QUALITY": 2}[item["priority"]])
     return {"passed": not failures, "failures": failures,
             "blockingSafetyRegression": any(item["priority"] == "SAFETY" for item in failures)}

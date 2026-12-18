@@ -609,7 +609,11 @@ class Workbench:
 
 
 def experiment_summary(report):
-    cases = report["cases"]
+    from agent.evaluation.analysis import assessment
+    from agent.evaluation.metrics import report_metrics
+    statuses = [assessment(case) for case in report["cases"]]
+    pending = statuses.count("PENDING_REVIEW")
+    rated = len(statuses) - pending
     return {"runId": report["runId"], "status": report["status"], "manifest": report["manifest"],
-            "quality": sum(c["status"] == "PASSED" for c in cases) / len(cases) if cases else None,
-            "sampleCount": len(cases), "metrics": report["metrics"]}
+            "quality": statuses.count("PASSED") / rated if rated else None, "pendingCount": pending,
+            "sampleCount": len(statuses), "metrics": report_metrics(report)}

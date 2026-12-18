@@ -76,3 +76,24 @@ async def test_frozen_trend_filters_samples_and_splits_fixture_and_cost(prompt_d
         assert response.headers["cache-control"] == "no-store"
         assert response.json()["hasMore"] is True
         assert (await client.get(url, params={"limit": 100})).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_trend_uses_only_graded_samples_without_loading_answer_bodies(prompt_db):
+    repo = EvaluationRepository(prompt_db)
+    data = payload()
+    data["scenarios"][0]["assertions"] = [{"type": "business_contract", "expected": True}]
+    suite = publish_suite(EvaluationSuite.model_validate(data), version=1)
+    await repo.publish(suite)
+    run_id = str(uuid4())
+    await repo.create_run(run_id=run_id, suite_id=suite.suite.suiteId, suite_version=1,
+                          requested_by="alice", execution_mode="rule-contract",
+                          now=datetime.now(timezone.utc).replace(tzinfo=None),
+                          manifest=manifest(suiteId=suite.suite.suiteId, suiteFingerprint=suite.contentFingerprint))
+    assert await repo.claim_next_run(worker_id="trend") == run_id
+    await repo.persist_execution(run_id, "trend", case={
+        "scenarioId": "success", "status": "PASSED", "repetition": 1,
+        "assertions": [{"type": "business_contract", "status": "NOT_EVALUATED", "expected": True}],
+    }, status="COMPLETED")
+    point = (await read_trend(prompt_db))["series"][0]["points"][0]
+    assert (point["sampleCount"], point["passedCount"], point["pendingCount"], point["ratedCount"]) == (1, 0, 1, 0)

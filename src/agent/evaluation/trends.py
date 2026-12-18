@@ -1,4 +1,4 @@
-"""Summarize recent frozen runs without reading inputs, outputs or assertions."""
+"""Read statuses and frozen metrics, never question, answer or assertion content."""
 
 from collections import Counter, defaultdict
 from datetime import timezone
@@ -72,6 +72,7 @@ def _segments(runs, by_run):
         metrics = {metric["name"]: metric for metric in _json(run["metrics_json"], [])}
         cases = by_run[run["run_id"]]
         sample_count = len(cases)
+        pending = sum(c["status"] == "PASSED" and bool(c.get("pending")) for c in cases)
         basis = tuple(manifest.get(key) for key, _ in BASIS_FIELDS)
         cases_key = frozenset((case["scenario_id"], case["repetition"]) for case in cases)
         complete_basis = all(manifest.get(key) is not None for key in REQUIRED_BASIS_FIELDS)
@@ -95,7 +96,8 @@ def _segments(runs, by_run):
         latency_values = latency.get("value")
         p95 = latency_values.get("p95") if isinstance(latency_values, dict) else None
         latency_basis = None
-        if (sample_count and latency.get("denominator") == sample_count and latency.get("excluded") == 0
+        if (sample_count and all(c["status"] in {"PASSED", "FAILED"} for c in cases)
+                and latency.get("denominator") == sample_count and latency.get("excluded") == 0
                 and latency.get("unit") == "milliseconds" and _number(p95)):
             latency_basis = ("milliseconds", sample_count)
         cost, cost_basis = _cost(metrics.get("estimated_model_cost") or {}, sample_count) if sample_count else (None, None)
@@ -103,7 +105,8 @@ def _segments(runs, by_run):
             "runId": run["run_id"], "suiteId": run["suite_id"], "suiteTitle": run["title"],
             "suiteVersion": run["suite_version"], "executionMode": run["execution_mode"],
             "createdAt": beginning.isoformat(), "sampleCount": sample_count,
-            "passedCount": sum(case["status"] == "PASSED" for case in cases),
+            "passedCount": sum(case["status"] == "PASSED" for case in cases) - pending,
+            "pendingCount": pending, "ratedCount": sample_count - pending,
             "p95Ms": p95 if latency_basis else None, "cost": cost,
             "latencyConnects": latency_basis is not None and latency_basis == previous_latency_basis,
             "costConnects": cost_basis is not None and cost_basis == previous_cost_basis,
@@ -142,7 +145,11 @@ async def read_trend(storage, *, suite_id=None, limit=20):
         if runs:
             placeholders = ",".join(["%s"] * len(runs))
             await cursor.execute(
-                "SELECT c.run_id,c.scenario_id,c.repetition,c.status FROM evaluation_cases c "
+                "SELECT c.run_id,c.scenario_id,c.repetition,c.status, "
+                "EXISTS(SELECT 1 FROM evaluation_assertion_results a "
+                "WHERE a.run_id=c.run_id AND a.scenario_id=c.scenario_id AND a.repetition=c.repetition "
+                "AND a.execution_generation=c.execution_generation AND a.assertion_type='business_contract' "
+                "AND a.status='NOT_EVALUATED') AS pending FROM evaluation_cases c "
                 "JOIN evaluation_runs r ON r.run_id=c.run_id AND r.execution_generation=c.execution_generation "
                 f"WHERE c.run_id IN ({placeholders}) LIMIT %s",
                 tuple(run["run_id"] for run in runs) + (MAX_SAMPLE_ROWS + 1,),

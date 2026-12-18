@@ -45,6 +45,8 @@ def report_metrics(report):
            for case in cases for a in case.get("assertions", [])):
         name = "hard_constraint_pass_rate"
         replacements[name] = _rate(name, cases, HARD_CONSTRAINTS, mode)
+    if any(c.get("durationMs") is not None for c in cases) and any(m["name"] == "latency_distribution" for m in metrics):
+        replacements["latency_distribution"] = _latency_distribution(cases, mode)
     return [replacements.get(m["name"], m) for m in metrics]
 
 
@@ -54,6 +56,27 @@ def _percentile(values, percentile):
     ordered = sorted(values)
     index = max(0, math.ceil(percentile * len(ordered)) - 1)
     return ordered[index]
+
+
+def _latency_distribution(cases, mode):
+    from agent.evaluation.analysis import execution_error, response_latency
+    latencies, excluded = [], Counter()
+    for case in cases:
+        duration = response_latency(case)
+        if duration is None:
+            excluded["execution_error" if execution_error(case) else "missing_telemetry"] += 1
+        else:
+            latencies.append(duration)
+    return {
+        "name": "latency_distribution", "numerator": None, "denominator": len(latencies),
+        "excluded": len(cases) - len(latencies), "exclusionReasons": dict(excluded),
+        "unit": "milliseconds", "executionMode": mode,
+        "value": None if not latencies else {
+            "p50": _percentile(latencies, .5), "p95": _percentile(latencies, .95),
+            "min": min(latencies), "max": max(latencies),
+        },
+        "status": "NOT_AVAILABLE" if not latencies else "MEASURED",
+    }
 
 
 def calculate_metrics(report, *, input_cost_per_1k=None, output_cost_per_1k=None):
@@ -78,18 +101,7 @@ def calculate_metrics(report, *, input_cost_per_1k=None, output_cost_per_1k=None
         "executionMode": mode, "value": None if not cases else len(completed) / len(cases),
         "status": "NOT_APPLICABLE" if not cases else "MEASURED",
     })
-    latencies = [case["durationMs"] for case in cases if isinstance(case.get("durationMs"), (int, float))]
-    metrics.append({
-        "name": "latency_distribution", "numerator": None, "denominator": len(latencies),
-        "excluded": len(cases) - len(latencies),
-        "exclusionReasons": {"missing_telemetry": len(cases) - len(latencies)} if len(latencies) != len(cases) else {},
-        "unit": "milliseconds", "executionMode": mode,
-        "value": None if not latencies else {
-            "p50": _percentile(latencies, .5), "p95": _percentile(latencies, .95),
-            "min": min(latencies), "max": max(latencies),
-        },
-        "status": "NOT_AVAILABLE" if not latencies else "MEASURED",
-    })
+    metrics.append(_latency_distribution(cases, mode))
     telemetry = [usage for case in cases if isinstance(usage := case.get("usage") or (case.get("result") or {}).get("usage"), dict) and usage.get("inputTokens") is not None and usage.get("outputTokens") is not None]
     input_tokens = sum(item.get("inputTokens", 0) for item in telemetry)
     output_tokens = sum(item.get("outputTokens", 0) for item in telemetry)

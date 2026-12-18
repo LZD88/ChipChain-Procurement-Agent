@@ -97,16 +97,39 @@ def report_analysis(report):
             'failedCases':failures,'scenarios':scenarios,'sampleCount':sum(len(c) for c in groups.values()),
             'releaseDecision':False,'limitation':'描述当前测试样本；重复运行不等于独立业务样本，少量样本不能证明稳定或线上效果'}
 
+def execution_error(case: dict) -> bool:
+    # A completed but incorrect answer still has a measurable latency.
+    return (case.get("status") not in {"PASSED", "FAILED"}
+            or (case.get("result") or {}).get("reason") in {"budget_exceeded", "timeout", "dependency_failure"})
+
+
+def response_latency(case: dict) -> float | None:
+    value = case.get("durationMs")
+    if (execution_error(case) or type(value) not in (int, float)
+            or not math.isfinite(value) or value < 0):
+        return None
+    return value
+
+
 def paired_analysis(before,after):
     a={(c['scenarioId'],c.get('repetition',1)):c for c in before.get('cases',[])}
     b={(c['scenarioId'],c.get('repetition',1)):c for c in after.get('cases',[])}
     paired=sorted(a.keys()&b.keys());deltas=[]
-    improved=regressed=0
+    improved = regressed = errors = pending = 0
     for key in paired:
-        improved+=a[key]['status']!='PASSED' and b[key]['status']=='PASSED'
-        regressed+=a[key]['status']=='PASSED' and b[key]['status']!='PASSED'
-        x,y=a[key].get('durationMs'),b[key].get('durationMs')
-        if isinstance(x,(int,float)) and isinstance(y,(int,float)) and math.isfinite(x) and math.isfinite(y):deltas.append(y-x)
+        left, right = a[key], b[key]
+        if execution_error(left) or execution_error(right):
+            errors += 1
+            continue
+        previous, current = assessment(left), assessment(right)
+        if "PENDING_REVIEW" in (previous, current):
+            pending += 1
+        else:
+            improved += previous == "FAILED" and current == "PASSED"
+            regressed += previous == "PASSED" and current == "FAILED"
+        x, y = response_latency(left), response_latency(right)
+        if x is not None and y is not None:
+            deltas.append(y-x)
     mean=sum(deltas)/len(deltas) if deltas else None
     interval=None
     if len(deltas)>=5:
@@ -116,4 +139,5 @@ def paired_analysis(before,after):
         half=t*sd/math.sqrt(len(deltas));interval={'low':mean-half,'high':mean+half,'level':.95,'method':'paired-t-descriptive'}
     return {'pairedCount':len(paired),'baselineUnmatched':len(a)-len(paired),'candidateUnmatched':len(b)-len(paired),
             'improved':improved,'regressed':regressed,'latencyMeanDeltaMs':mean,'latencyPairs':len(deltas),
-            'latencyInterval':interval,'sufficient':len(paired)>=5,'causalClaim':False}
+            'executionErrorPairs':errors, 'pendingPairs':pending, 'latencyExcluded':len(paired)-len(deltas),
+            'latencyInterval':interval,'sufficient':len(paired)-errors-pending>=5,'causalClaim':False}
