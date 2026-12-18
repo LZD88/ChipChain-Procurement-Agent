@@ -97,3 +97,41 @@ async def test_trend_uses_only_graded_samples_without_loading_answer_bodies(prom
     }, status="COMPLETED")
     point = (await read_trend(prompt_db))["series"][0]["points"][0]
     assert (point["sampleCount"], point["passedCount"], point["pendingCount"], point["ratedCount"]) == (1, 0, 1, 0)
+
+
+@pytest.mark.asyncio
+async def test_trend_excludes_over_budget_samples_from_historical_p95(prompt_db):
+    from agent.evaluation.reporting import portable_report
+
+    repo = EvaluationRepository(prompt_db)
+    data = payload()
+    data["scenarios"][0].update(executionMode="prompt-candidate", repetitions=3)
+    suite = publish_suite(EvaluationSuite.model_validate(data), version=1)
+    await repo.publish(suite)
+    basis = manifest(suiteId=suite.suite.suiteId, suiteFingerprint=suite.contentFingerprint,
+                     executionMode="prompt-candidate", repetitionCount=3, modelId="model", providerId="provider",
+                     promptVersion="v1", deploymentFingerprint="d" * 64)
+    frozen = {"name": "latency_distribution", "value": {"p95": 60000},
+              "denominator": 3, "excluded": 0, "unit": "milliseconds"}
+    over_budget = ("FAILED", 60000, {"reason": "budget_exceeded"})
+    for samples, expected in [
+        ([over_budget] * 3, None),
+        ([("PASSED", 20, {}), ("FAILED", 40, {}), over_budget], 40),
+    ]:
+        run_id = str(uuid4())
+        await repo.create_run(run_id=run_id, suite_id=suite.suite.suiteId, suite_version=1,
+                              requested_by="alice", execution_mode="prompt-candidate", manifest=basis)
+        assert await repo.claim_next_run(worker_id="trend") == run_id
+        for repetition, (status, duration, result) in enumerate(samples, start=1):
+            await repo.persist_execution(run_id, "trend", case={
+                "scenarioId": "success", "repetition": repetition, "status": status,
+                "durationMs": duration, "result": result,
+                "assertions": [{"type": "recommended_part_equals", "expected": 7,
+                                "status": "ERROR" if result else status}],
+            })
+        await repo.finish_run(run_id, claim_token="trend", status="COMPLETED", result={"metrics": [frozen]})
+        report = portable_report(await repo.get_report(run_id))
+        latency = report["metrics"][0]["value"] or {}
+        point = (await read_trend(prompt_db, limit=1))["series"][0]["points"][0]
+        assert point["runId"] == run_id
+        assert point["p95Ms"] == latency.get("p95") == expected

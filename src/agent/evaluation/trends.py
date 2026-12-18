@@ -1,9 +1,12 @@
-"""Read statuses and frozen metrics, never question, answer or assertion content."""
+"""Read sample metadata and frozen metrics, never question, answer or assertion content."""
 
 from collections import Counter, defaultdict
 from datetime import timezone
 import json
 from math import isfinite
+
+from agent.evaluation.analysis import execution_error
+from agent.evaluation.metrics import report_metrics
 
 
 MAX_RUNS = 30
@@ -93,13 +96,19 @@ def _segments(runs, by_run):
             previous_latency_basis = previous_cost_basis = None
 
         latency = metrics.get("latency_distribution") or {}
+        eligible = frozenset((c["scenario_id"], c["repetition"]) for c in cases if not execution_error(c))
+        if latency and 0 < len(eligible) < sample_count:
+            # Older runs counted budget failures as timed answers. Recompute only
+            # the display metric, keeping the original evidence unchanged.
+            latency, = report_metrics({"cases": cases, "metrics": [latency], "executionMode": run["execution_mode"]})
         latency_values = latency.get("value")
         p95 = latency_values.get("p95") if isinstance(latency_values, dict) else None
         latency_basis = None
-        if (sample_count and all(c["status"] in {"PASSED", "FAILED"} for c in cases)
-                and latency.get("denominator") == sample_count and latency.get("excluded") == 0
+        if (eligible and latency.get("denominator") == len(eligible)
+                and latency.get("excluded") == sample_count - len(eligible)
                 and latency.get("unit") == "milliseconds" and _number(p95)):
-            latency_basis = ("milliseconds", sample_count)
+            # Equal counts alone do not imply the same samples were measured.
+            latency_basis = eligible
         cost, cost_basis = _cost(metrics.get("estimated_model_cost") or {}, sample_count) if sample_count else (None, None)
         point = {
             "runId": run["run_id"], "suiteId": run["suite_id"], "suiteTitle": run["title"],
@@ -145,7 +154,8 @@ async def read_trend(storage, *, suite_id=None, limit=20):
         if runs:
             placeholders = ",".join(["%s"] * len(runs))
             await cursor.execute(
-                "SELECT c.run_id,c.scenario_id,c.repetition,c.status, "
+                "SELECT c.run_id,c.scenario_id,c.repetition,c.status,c.duration_ms AS durationMs, "
+                "JSON_UNQUOTE(JSON_EXTRACT(c.output_json,'$.reason')) AS reason, "
                 "EXISTS(SELECT 1 FROM evaluation_assertion_results a "
                 "WHERE a.run_id=c.run_id AND a.scenario_id=c.scenario_id AND a.repetition=c.repetition "
                 "AND a.execution_generation=c.execution_generation AND a.assertion_type='business_contract' "
@@ -155,6 +165,8 @@ async def read_trend(storage, *, suite_id=None, limit=20):
                 tuple(run["run_id"] for run in runs) + (MAX_SAMPLE_ROWS + 1,),
             )
             cases = list(await cursor.fetchall())
+            for case in cases:
+                case["result"] = {"reason": case.pop("reason")}
     if len(cases) > MAX_SAMPLE_ROWS:
         raise TrendSampleLimit("选中的样本过多，请选择单个套件或减少运行次数。")
     suites = {run["suite_id"]: run["title"] for run in reversed(runs)}
