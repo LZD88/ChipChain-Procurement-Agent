@@ -35,22 +35,25 @@ def _cases(report):
 
 
 def _scenario_summary(cases):
-    from agent.evaluation.analysis import wilson
-    statuses = Counter(case.get("status", "UNKNOWN") for case in cases)
+    from agent.evaluation.analysis import assessment, wilson
+    statuses = Counter(assessment(case) for case in cases)
     recommendations = Counter(
         case["result"]["recommendedPartId"] for case in cases
-        if "recommendedPartId" in (case.get("result") or {})
+        if assessment(case) != "PENDING_REVIEW" and "recommendedPartId" in (case.get("result") or {})
     )
     count = len(cases)
     passed = statuses.get("PASSED", 0)
+    pending = statuses.get("PENDING_REVIEW", 0)
+    rated = count - pending
     return {
         "sampleCount": count,
         "passedCount": passed,
-        "passRate": passed / count if count else None,
-        'interval':wilson(passed,count),
+        "pendingCount": pending, "ratedCount": rated,
+        "passRate": passed / rated if rated else None,
+        'interval':wilson(passed,rated),
         "statusCounts": dict(sorted(statuses.items())),
         # A single observation cannot establish repeatability.
-        "hasVariation": (len(statuses) > 1 or len(recommendations) > 1) if count > 1 else None,
+        "hasVariation": (len(statuses.keys() - {"PENDING_REVIEW"}) > 1 or len(recommendations) > 1) if rated > 1 else None,
         "recommendationCounts": [
             {"partId": part_id, "count": recommendations[part_id]}
             for part_id in sorted(recommendations, key=lambda value: (value is None, str(value)))
@@ -80,8 +83,9 @@ def compare_runs(baseline, candidate):
             },
             "candidateChanges": (after or {}).get("diff", {}).get("candidates", []),
         })
-    before_metrics = {item["name"]: item for item in baseline.get("metrics", [])}
-    after_metrics = {item["name"]: item for item in candidate.get("metrics", [])}
+    from agent.evaluation.metrics import report_metrics
+    before_metrics = {item["name"]: item for item in report_metrics(baseline)}
+    after_metrics = {item["name"]: item for item in report_metrics(candidate)}
     metric_deltas = []
     for name in sorted(set(before_metrics) & set(after_metrics)):
         before_value, after_value = before_metrics[name].get("value"), after_metrics[name].get("value")

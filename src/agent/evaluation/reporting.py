@@ -18,6 +18,9 @@ def portable_report(report: dict[str, Any]) -> dict[str, Any]:
     body = jsonable_encoder(deepcopy(report))
     from agent.evaluation.analysis import report_analysis
     body['analysis']=report_analysis(body)
+    if body.get("metrics"):
+        from agent.evaluation.metrics import report_metrics
+        body["metrics"] = report_metrics(body)
     body["exportVersion"] = EXPORT_VERSION
     body["incomplete"] = body.get("status") != "COMPLETED" or bool(body.get("incomplete"))
     body["completionLabel"] = "INCOMPLETE" if body["incomplete"] else "COMPLETE"
@@ -59,10 +62,11 @@ def render_markdown(report: dict[str, Any]) -> str:
         "| Scenario | Repetition | Status | Assertions |",
         "| --- | ---: | --- | ---: |",
     ])
+    from agent.evaluation.analysis import assessment
     for case in body.get("cases", []):
         lines.append(
             f"| {case.get('scenarioId', '')} | {case.get('repetition', 1)} | "
-            f"{case.get('status', 'UNKNOWN')} | {len(case.get('assertions', []))} |"
+            f"{assessment(case)} | {len(case.get('assertions', []))} |"
         )
     lines.extend([
         "",

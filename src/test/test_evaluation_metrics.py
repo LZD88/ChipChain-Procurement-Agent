@@ -45,3 +45,32 @@ def test_metrics_publish_numerators_denominators_exclusions_latency_tokens_and_c
     assert by_name(report, "latency_distribution")["value"] == {"p50": 10, "p95": 30, "min": 10, "max": 30}
     assert by_name(report, "token_usage")["value"]["total"] == 150
     assert by_name(report, "estimated_model_cost")["status"] == "ESTIMATED"
+
+
+def test_pending_business_check_is_neither_a_pass_nor_a_failure():
+    from agent.evaluation.reporting import portable_report
+    from agent.evaluation.comparison import compare_runs
+
+    pending = {"scenarioId": "traffic", "status": "PASSED", "repetition": 1,
+               "assertions": [{"type": "business_contract", "status": "NOT_EVALUATED"}],
+               "result": {"businessQuality": {"pending": 1}}}
+    report = {"status": "COMPLETED", "cases": [pending]}
+    report["metrics"] = [{"name": "hard_constraint_pass_rate", "value": 0.0}]
+    assert by_name(portable_report(report), "hard_constraint_pass_rate")["value"] is None
+    assert report["metrics"][0]["value"] == 0.0
+    result = portable_report(report)["analysis"]
+    assert result["conclusion"] == "PENDING_REVIEW"
+    assert (result["pendingCount"], result["failedCases"]) == (1, 0)
+    assert result["scenarios"][0]["passRate"] is None
+    assert by_name(calculate_metrics(report), "hard_constraint_pass_rate")["value"] is None
+    passed = {"scenarioId": "traffic", "status": "PASSED", "repetition": 2,
+              "assertions": [{"type": "business_contract", "status": "PASSED"}]}
+    mixed = {**report, "cases": [pending, passed]}
+    metric = by_name(calculate_metrics(mixed), "hard_constraint_pass_rate")
+    assert (metric["numerator"], metric["denominator"], metric["excluded"]) == (1, 1, 1)
+    summary = compare_runs(report, mixed)["scenarioSummaries"][0]["after"]
+    assert (summary["passedCount"], summary["pendingCount"], summary["passRate"]) == (1, 1, 1)
+    failed = {**pending, "status": "FAILED"}
+    analysis = portable_report({**report, "cases": [failed, passed]})["analysis"]
+    assert (analysis["pendingCount"], analysis["failedCases"]) == (0, 1)
+    assert pending["status"] == "PASSED"

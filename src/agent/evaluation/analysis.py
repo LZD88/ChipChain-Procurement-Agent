@@ -58,21 +58,41 @@ def attribute_case(case: dict) -> dict:
     return finding("unknown", "证据不足，请查看该次执行的断言和事件")
 
 
+def assessment(case: dict) -> str:
+    """Keep execution evidence intact, with failed checks taking precedence."""
+    status = case.get("status", "UNKNOWN")
+    quality = (case.get("result") or {}).get("businessQuality") or {}
+    if status == "PASSED" and (quality.get("pending") or any(
+        a.get("type") == "business_contract" and a.get("status") == "NOT_EVALUATED"
+        for a in case.get("assertions", [])
+    )):
+        return "PENDING_REVIEW"
+    return status
+
+
 def report_analysis(report):
     groups=defaultdict(list)
     for case in report.get('cases',[]):groups[case['scenarioId']].append(case)
     scenarios=[]
     for scenario,cases in sorted(groups.items()):
-        passed=sum(c.get('status')=='PASSED' for c in cases)
-        outcomes={(c.get('status'),str((c.get('result') or {}).get('recommendedPartId'))) for c in cases}
-        scenarios.append({'scenarioId':scenario,'sampleCount':len(cases),'passedCount':passed,'passRate':passed/len(cases),
-            'interval':wilson(passed,len(cases)),'hasVariation':len(outcomes)>1 if len(cases)>1 else None,
-            'sufficient':len(cases)>=5})
+        passed = sum(assessment(c) == "PASSED" for c in cases)
+        pending = sum(assessment(c) == "PENDING_REVIEW" for c in cases)
+        rated = len(cases) - pending
+        outcomes = {(c.get('status'), str((c.get('result') or {}).get('recommendedPartId')))
+                    for c in cases if assessment(c) != 'PENDING_REVIEW'}
+        scenarios.append({'scenarioId':scenario,'sampleCount':len(cases),'pendingCount':pending,
+            'ratedCount':rated,'passedCount':passed,'passRate':passed/rated if rated else None,
+            'interval':wilson(passed,rated),'hasVariation':len(outcomes)>1 if rated>1 else None,
+            'sufficient':rated>=5})
     counts=Counter(reason_group(c) for c in report.get('cases',[]) if c.get('status')!='PASSED')
     incomplete=report.get('status')!='COMPLETED' or report.get('incomplete') or any(c.get('status') not in {'PASSED','FAILED'} for c in report.get('cases',[]))
     failures=sum(counts.values())
+    pending_count = sum(s["pendingCount"] for s in scenarios)
     conclusion='INCOMPLETE' if incomplete else 'NEEDS_ATTENTION' if failures else 'PASSED_OBSERVED' if scenarios else 'NO_SAMPLES'
+    if pending_count and conclusion == "PASSED_OBSERVED":
+        conclusion = "PENDING_REVIEW"
     return {'version':'evaluation-analysis-v1','conclusion':conclusion,'failureGroups':dict(counts),
+            'pendingCount':pending_count,
             'attributions':[attribute_case(c) for c in report.get('cases', []) if c.get('status') != 'PASSED'],
             'failedCases':failures,'scenarios':scenarios,'sampleCount':sum(len(c) for c in groups.values()),
             'releaseDecision':False,'limitation':'描述当前测试样本；重复运行不等于独立业务样本，少量样本不能证明稳定或线上效果'}

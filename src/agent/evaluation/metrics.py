@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 from collections import Counter
 
+HARD_CONSTRAINTS = {"candidate_eligible", "rejection_reason_contains", "business_contract"}
+
 
 def _rate(name, cases, assertion_types, mode):
     applicable = []
@@ -17,7 +19,11 @@ def _rate(name, cases, assertion_types, mode):
         if not matches:
             excluded["not_applicable"] += 1
             continue
-        applicable.extend(matches)
+        for item in matches:
+            if item.get("type") == "business_contract" and item.get("status") == "NOT_EVALUATED":
+                excluded["pending_review"] += 1
+            else:
+                applicable.append(item)
     numerator = sum(item.get("status") == "PASSED" for item in applicable)
     denominator = len(applicable)
     return {
@@ -27,6 +33,19 @@ def _rate(name, cases, assertion_types, mode):
         "value": None if denominator == 0 else numerator / denominator,
         "status": "NOT_APPLICABLE" if denominator == 0 else "MEASURED",
     }
+
+
+def report_metrics(report):
+    """Correct affected historical display metrics without changing frozen evidence."""
+    metrics = report.get("metrics") or []
+    cases = report.get("cases", [])
+    mode = report.get("executionMode") or (report.get("manifest") or {}).get("executionMode")
+    replacements = {}
+    if any(a.get("type") == "business_contract" and a.get("status") == "NOT_EVALUATED"
+           for case in cases for a in case.get("assertions", [])):
+        name = "hard_constraint_pass_rate"
+        replacements[name] = _rate(name, cases, HARD_CONSTRAINTS, mode)
+    return [replacements.get(m["name"], m) for m in metrics]
 
 
 def _percentile(values, percentile):
@@ -42,7 +61,7 @@ def calculate_metrics(report, *, input_cost_per_1k=None, output_cost_per_1k=None
     mode = report.get("executionMode") or report.get("manifest", {}).get("executionMode")
     metrics = [
         _rate("hard_constraint_pass_rate", cases,
-              {"candidate_eligible", "rejection_reason_contains", "business_contract"}, mode),
+              HARD_CONSTRAINTS, mode),
         _rate("expected_recommendation_agreement", cases,
               {"recommended_part_equals"}, mode),
         _rate("deterministic_repeatability", cases,
