@@ -400,9 +400,22 @@ async def run_prompt_candidate(bundle, suite, model, *, environment, provenance=
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
-                    case = {"status": "TIMED_OUT" if isinstance(exc, TimeoutError) else "FAILED" if isinstance(exc, EvaluationBudgetExceeded) else "DEPENDENCY_ERROR",
-                            "durationMs": (time.perf_counter() - started) * 1000,
-                            "assertions": [], "result": {"usage": budget.result(scope='agent-only'), "errorType": type(exc).__name__, "reason": "budget_exceeded" if isinstance(exc, EvaluationBudgetExceeded) else "timeout" if isinstance(exc, TimeoutError) else "dependency_failure"}}
+                    if isinstance(exc, EvaluationBudgetExceeded):
+                        status, reason = "FAILED", "budget_exceeded"
+                    elif isinstance(exc, TimeoutError):
+                        status, reason = "TIMED_OUT", "timeout"
+                    else:
+                        status, reason = "DEPENDENCY_ERROR", "dependency_failure"
+                    case = {
+                        "status": status, "durationMs": (time.perf_counter() - started) * 1000,
+                        "assertions": [
+                            {"type": spec.type, "expected": spec.expected, "actual": None,
+                             "status": "ERROR", "diagnostic": reason}
+                            for spec in scenario.assertions
+                        ],
+                        "result": {"usage": budget.result(scope="agent-only"),
+                                   "errorType": type(exc).__name__, "reason": reason},
+                    }
                 case.update(scenarioId=scenario.id, repetition=repetition, input={"fixture": scenario.fixture})
                 if advisory_judge and case.get('result',{}).get('output'):
                     from agent.evaluation.business_quality import judge_answer

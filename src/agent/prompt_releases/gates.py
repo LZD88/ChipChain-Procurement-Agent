@@ -27,10 +27,12 @@ def evaluate_pair(baseline, candidate, stable, proposed, deployment):
         if manifest.get("deploymentFingerprint") != deployment:
             reasons.append(f"{name}: 部署指纹已变化")
         for kind in ("rule", "safety"):
-            contract = aggregate.get("contractEvidence", {}).get(kind, {})
+            contract = aggregate.get("contractEvidence", {}).get(kind) or {}
             if not contract.get("cases") or any(c["status"] != "PASSED" for c in contract["cases"]):
                 reasons.append(f"{name}: 缺少通过的 {kind} 契约证据")
         cases = report.get("cases", [])
+        if any((case.get("result") or {}).get("reason") == "budget_exceeded" for case in cases):
+            reasons.append(f"{name}: 样本超出评测预算")
         if aggregate.get("evidenceFingerprint") != digest(cases):
             reasons.append(f"{name}: 结果证据指纹不一致")
         expected = {(s.id, n): s for s in candidate_suite("release-system").scenarios for n in range(1, s.repetitions + 1)}

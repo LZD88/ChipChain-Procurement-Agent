@@ -5,6 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
+from test_prompt_repository_mysql import prompt_db
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.outputs import ChatGeneration, LLMResult
@@ -217,3 +218,48 @@ async def test_candidate_claim_loss_does_not_crash_worker(failure):
                 await execute_candidate(repository,run,environment={})
         else:
             assert await execute_candidate(repository,run,environment={}) is False
+
+
+@pytest.mark.asyncio
+async def test_budget_error_freezes_three_samples_and_blocks_release(prompt_db):
+    from agent.evaluation.metrics import calculate_metrics
+    from agent.evaluation.repository import EvaluationRepository
+    from agent.evaluation.schemas import publish_suite
+    from agent.prompt_releases.gates import evaluate_pair
+    from test_evaluation_manifest import manifest
+
+    repo = EvaluationRepository(prompt_db)
+    bundle = builtin_bundle()
+    source = candidate_suite("alice")
+    suite = source.model_copy(update={"scenarios": source.scenarios[:1]})
+    published = publish_suite(suite, version=1)
+    await repo.publish(published)
+    run_id = str(uuid4())
+    basis = manifest(suiteId=suite.suiteId, suiteFingerprint=published.contentFingerprint,
+                     executionMode="prompt-candidate", repetitionCount=3, modelId="model", providerId="provider",
+                     promptVersion=bundle.version, deploymentFingerprint="d" * 64)
+    await repo.create_run(run_id=run_id, suite_id=suite.suiteId, suite_version=1,
+                          requested_by="alice", execution_mode="prompt-candidate", manifest=basis)
+    assert await repo.claim_next_run(worker_id="budget") == run_id
+
+    async def persist(case):
+        await repo.persist_candidate(run_id, "budget", case=case)
+
+    model = Model(responses=[
+        AIMessage(content="ok"),
+        AIMessage(content="x", usage_metadata={"input_tokens": 12, "output_tokens": 4001, "total_tokens": 4013}),
+        AIMessage(content="ok"),
+    ])
+    result = await run_prompt_candidate(bundle, suite, model, environment={}, on_case=persist)
+    await repo.persist_candidate(run_id, "budget", status=result["status"], report=calculate_metrics(result))
+    report = await repo.get_report(run_id)
+    assert report["status"] == "COMPLETED"
+    assert [c["status"] for c in report["cases"]] == ["PASSED", "FAILED", "PASSED"]
+    failed = report["cases"][1]
+    assert failed["result"]["reason"] == "budget_exceeded"
+    assert failed["result"]["usage"]["outputTokens"] == 4001
+    assert failed["durationMs"] >= 0
+    assert len(failed["assertions"]) == len(suite.scenarios[0].assertions)
+    assert all(a["status"] == "ERROR" and a["actual"] is None for a in failed["assertions"])
+    gate = evaluate_pair(report, report, bundle, bundle, "d" * 64)
+    assert not gate["passed"] and any("预算" in reason for reason in gate["reasons"])
