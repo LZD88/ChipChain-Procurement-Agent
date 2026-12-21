@@ -12,7 +12,7 @@ from .repository import PromptRepository, ReleaseConflict, decode, now
 
 
 class PromptReleaseService(PromptRepository):
-    async def release_advice(self, state, observations, guard):
+    async def release_advice(self, state, observations, guard, *, promotion_cur=None, policy=None):
         """Explain this rollout from the same samples as the page, without changing it."""
         from .canary_guard import CanaryGuardMaintenance, CanaryGuardPolicy, comparable_costs
 
@@ -26,7 +26,7 @@ class PromptReleaseService(PromptRepository):
         if release != observations.get("releaseId") or not state.get("enabled", True):
             return decision("observe", "发布状态已变更或已暂停，请刷新后再判断。")
         try:
-            policy = CanaryGuardPolicy.from_env()
+            policy = policy or CanaryGuardPolicy.from_env()
         except ValueError:
             return decision("observe", "发布检查配置无效，请检查阈值。")
         if observations["hours"] != policy.window_hours:
@@ -35,18 +35,21 @@ class PromptReleaseService(PromptRepository):
         if not guard_check.assess(state, observations, {})["evaluated"]:
             return decision("observe", f"两组各需至少 {policy.min_samples} 条完成、耗时和用量记录，样本仍不足。",
                             samplesReady=False, offlinePassed=None)
-        gate_valid = False
-        try:
-            async with self.storage.cursor() as cur:
-                gate = await self.validate_gate(state.get("gateId"), state, cur=cur)
-                gate_valid = gate["candidate_version"] == state["canary"]
-        except (ReleaseConflict, ValueError):
-            pass
-        feedback = await self.feedback_counts(release, hours=policy.window_hours)
+        # The locked promotion path already checked the selected (possibly renewed) gate.
+        gate_valid = promotion_cur is not None
+        if not gate_valid:
+            try:
+                async with self.storage.cursor() as cur:
+                    gate = await self.validate_gate(state.get("gateId"), state, cur=cur)
+                    gate_valid = gate["candidate_version"] == state["canary"]
+            except (ReleaseConflict, ValueError):
+                pass
+        feedback = await self.feedback_counts(release, hours=policy.window_hours,
+                                              since=observations.get("since"), cur=promotion_cur)
         report = guard_check.assess(state, observations, feedback)
         stable, trial = (observations["cohorts"][name] for name in ("stable", "canary"))
         evidence = {"offlinePassed": gate_valid, "samplesReady": report["evaluated"]}
-        if (await self.state())["revision"] != state["revision"]:
+        if promotion_cur is None and (await self.state())["revision"] != state["revision"]:
             return decision("observe", "版本已变化，请刷新后重新判断。")
         comparable = comparable_costs(stable, trial)
         labels = {"success_rate_drop": "成功率下降", "p95_regression": "P95 变慢",
@@ -54,7 +57,7 @@ class PromptReleaseService(PromptRepository):
         reasons = report["reasons"]
         same = guard.get("releaseId") == release
         count = guard["consecutiveBreaches"] if same else 0
-        evidence.update(costComparable=bool(comparable), reasons=reasons, consecutiveBreaches=count)
+        evidence.update(costComparable=bool(comparable and stable["estimatedCostUsd"] > 0), reasons=reasons, consecutiveBreaches=count)
         if reasons:
             sustained = count >= policy.consecutive_breaches and set(reasons).intersection(guard.get("reasons", []))
             progress = f"已连续异常 {count}/{policy.consecutive_breaches} 次。" if count else "等待下一次检查确认。"
@@ -190,16 +193,14 @@ class PromptReleaseService(PromptRepository):
                 if gate["candidate_version"] != state["canary"]:
                     raise ReleaseConflict("门禁与当前试用版本不匹配，请选择正在试用的版本")
                 state["gateId"] = gate["gate_id"]
-                minimum = promotion_policy.min_samples
                 observations = await self.observations(
-                    hours=promotion_policy.window_hours, release_id=state["releaseId"]
+                    hours=promotion_policy.window_hours, release_id=state["releaseId"], cur=cur
                 )
-                if any(
-                    observations["cohorts"][arm][field] < minimum
-                    for arm in ("stable", "canary")
-                    for field in ("completedCount", "durationSamples", "usageSamples")
-                ):
-                    raise ReleaseConflict(f"过去 {promotion_policy.window_hours} 小时稳定版和试用版各需至少 {minimum} 个完成、耗时和费用样本")
+                guard = await self.guard_state(cur=cur, lock=True)
+                advice = await self.release_advice(state, observations, guard, promotion_cur=cur,
+                                                   policy=promotion_policy)
+                if advice["action"] != "promote":
+                    raise ReleaseConflict(advice["reason"])
                 state.update(previousStable=state["stable"], stable=state["canary"], canary=None, percentage=0, status="PROMOTED")
             else:
                 revoked = state.get("canary") or (state["stable"] if state.get("previousStable") else None)

@@ -270,3 +270,23 @@ async def test_retention_abandoned_and_audit_survive(prompt_db):
         assert (await cur.fetchone())["n"] > 0
     assert statuses == {"active": "admitted", "abandoned": "abandoned", "recent": "success"}
     assert await repo.cleanup() == 0
+
+
+@pytest.mark.asyncio
+async def test_promotion_rechecks_online_regression_before_first_guard_tick(prompt_db):
+    from test_prompt_canary_guard import add_samples
+
+    service = PromptReleaseService(prompt_db)
+    await service.initialize("alice")
+    version = await service.create_version({**builtin_bundle().roles, "main": "试用回归"}, "alice", "回归")
+    pair = await service.pair(version.version, "alice")
+    await complete_synthetic_pair(prompt_db, pair)
+    gate = await service.gate(pair["stableRunId"], pair["candidateRunId"], "alice")
+    live = await service.transition("canary", "alice", expected_revision=1, idempotency_key="start",
+                                    gateId=gate["gateId"])
+    await add_samples(prompt_db, live["releaseId"], "stable", successes=20, durations=[1]*20, costs=[.01]*20)
+    await add_samples(prompt_db, live["releaseId"], "canary", successes=12, durations=[10]*20, costs=[.01]*20)
+    with pytest.raises(ReleaseConflict, match="成功率.*P95"):
+        await service.transition("promote", "alice", expected_revision=live["revision"], idempotency_key="bad")
+    assert (await service.state())["canary"] == version.version
+    assert (await service.state())["revision"] == live["revision"]

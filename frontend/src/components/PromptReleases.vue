@@ -57,8 +57,8 @@
               <details class="advanced"><summary>只邀请指定账号试用（可选）</summary><label>试用账号<input v-model="allowlist" placeholder="多个账号用英文逗号分隔" /></label><p class="hint small">只在这些账号中按上述比例选择用户，并非每个受邀账号都会命中。留空则面向所有用户。</p></details>
               <button class="primary" :disabled="!canTrial" @click="publish('canary')">{{ state.canary === selected ? '调整试用范围' : '开启小范围试用' }}</button><p class="hint small">{{ trialHint }}</p>
             </template>
-            <div v-if="state.canary" class="trial-observation"><strong>试用效果还需要多少样本？</strong><div v-for="arm in ['stable','canary']" :key="arm" class="sample-row"><span>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</span><b>完成 {{ observations?.cohorts?.[arm]?.completedCount || 0 }} · 耗时 {{ observations?.cohorts?.[arm]?.durationSamples || 0 }} · 费用 {{ observations?.cohorts?.[arm]?.usageSamples || 0 }} / {{ guardMinimumSamples }}</b></div><p class="hint small">{{ enoughSamples ? '两组完成、耗时和费用样本都已达到要求，可结合下方表现决定是否全面启用。' : `两组都需至少 ${guardMinimumSamples} 条完成、耗时和费用样本。现在可以回到聊天页继续使用，稍后再来查看。` }}</p><p class="auto-guard" :class="{ warning: guardBreaching }"><strong>自动止损</strong>{{ autoGuardText }}</p></div>
-            <div v-if="capabilities.maintain" class="actions"><button v-if="state.canary" :disabled="busy || !state.enabled || guardConfigurationInvalid || !enoughSamples" @click="publish('promote')">全面启用试用版</button><button v-if="state.canary || state.previousStable" class="danger" :disabled="busy || !state.enabled" @click="publish('rollback')">恢复原有版本</button></div><p v-if="state.canary || state.previousStable" class="hint small">恢复后，新请求使用原有版本；正在执行或等待确认的任务仍按原规则完成。</p>
+            <div v-if="state.canary" class="trial-observation"><strong>试用效果还需要多少样本？</strong><div v-for="arm in ['stable','canary']" :key="arm" class="sample-row"><span>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</span><b>完成 {{ observations?.cohorts?.[arm]?.completedCount || 0 }} · 耗时 {{ observations?.cohorts?.[arm]?.durationSamples || 0 }} · 费用 {{ observations?.cohorts?.[arm]?.usageSamples || 0 }} / {{ guardMinimumSamples }}</b></div><p class="hint small">{{ enoughSamples ? (promotionBlocked ? advice?.reason || '请刷新后重新检查试用效果。' : '线上样本已达标，全面启用前会再次检查。') : `两组都需至少 ${guardMinimumSamples} 条完成、耗时和费用样本。现在可以回到聊天页继续使用，稍后再来查看。` }}</p><p class="auto-guard" :class="{ warning: guardBreaching }"><strong>自动止损</strong>{{ autoGuardText }}</p></div>
+            <div v-if="capabilities.maintain" class="actions"><button v-if="state.canary" :disabled="busy || !state.enabled || !enoughSamples || promotionBlocked" @click="publish('promote')">全面启用试用版</button><button v-if="state.canary || state.previousStable" class="danger" :disabled="busy || !state.enabled" @click="publish('rollback')">恢复原有版本</button></div><p v-if="state.canary || state.previousStable" class="hint small">恢复后，新请求使用原有版本；正在执行或等待确认的任务仍按原规则完成。</p>
           </section>
         </div>
       </div>
@@ -101,6 +101,12 @@ const advice = computed(() => {
   if (!state.value?.canary || !item) return null
   return item.revision === state.value.revision && item.releaseId === state.value.releaseId
     ? item : { action: 'observe', reason: '试用版本有变化，请刷新后再判断。' }
+})
+// A newly passed gate can replace expired offline evidence without restarting the trial.
+const promotionBlocked = computed(() => {
+  const check = advice.value
+  return !check?.samplesReady || !check.costComparable || !!check.reasons?.length ||
+    !!check.consecutiveBreaches || (!check.offlinePassed && !(canTrial.value && gate.value.candidateVersion === state.value.canary))
 })
 const enoughSamples = computed(() => !guardConfigurationInvalid.value && observations.value?.hours === observations.value?.canaryGuard?.policy?.windowHours && ['stable', 'canary'].every(arm => {
   const cohort = observations.value?.cohorts?.[arm]

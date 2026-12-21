@@ -1,6 +1,7 @@
 """Transactional release registry and durable request attribution."""
 from __future__ import annotations
 
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -191,16 +192,16 @@ class PromptRepository:
             row = await cur.fetchone()
             return {"version": row["version"], **decode(row["binding_json"])} if row else None
 
-    async def observations(self, hours=24, *, release_id=None):
+    async def observations(self, hours=24, *, release_id=None, cur=None):
         from .observation import summarize
         if not 1 <= hours <= 720:
             raise ValueError("明细仅保留最近 30 天，超出窗口的样本已过期")
-        state = await self.state()
+        state = await self.state(cur=cur)
         release_id = release_id or state["releaseId"]
         since = now() - timedelta(hours=hours)
         if state.get("activatedAt") and release_id == state["releaseId"]:
             since = max(since, datetime.fromisoformat(state["activatedAt"]))
-        async with self.storage.cursor() as cur:
+        async with (nullcontext(cur) if cur is not None else self.storage.cursor()) as cur:
             await cur.execute("SELECT * FROM prompt_request_samples WHERE release_id <=> %s AND created_at>=%s ORDER BY created_at", (release_id, since))
             rows = [{**r, **decode(r["sample_json"])} for r in await cur.fetchall()]
             await cur.execute("SELECT version,COUNT(*) AS count FROM thread_prompt_bindings WHERE JSON_EXTRACT(binding_json,'$.pending')=true GROUP BY version")
@@ -210,9 +211,9 @@ class PromptRepository:
                 "versions": {version: summarize([r for r in rows if r["version"] == version]) for version in sorted({r["version"] for r in rows if r["version"]})},
                 "pendingApprovals": pending, "retentionDays": 30, "timingScope": "stream_excluding_input_guard"}
 
-    async def feedback_counts(self, release_id, *, hours=24):
-        since = now() - timedelta(hours=hours)
-        async with self.storage.cursor() as cur:
+    async def feedback_counts(self, release_id, *, hours=24, since=None, cur=None):
+        since = since or now() - timedelta(hours=hours)
+        async with (nullcontext(cur) if cur is not None else self.storage.cursor()) as cur:
             await cur.execute("""
                 SELECT s.cohort,COUNT(DISTINCT s.request_id) AS count
                 FROM prompt_request_samples s
@@ -223,9 +224,9 @@ class PromptRepository:
                 """, (release_id, since))
             return {row["cohort"]: int(row["count"]) for row in await cur.fetchall()}
 
-    async def guard_state(self):
-        async with self.storage.cursor() as cur:
-            await cur.execute("SELECT * FROM prompt_canary_guard_state WHERE environment=%s", (self.environment,))
+    async def guard_state(self, *, cur=None, lock=False):
+        async with (nullcontext(cur) if cur is not None else self.storage.cursor()) as cur:
+            await cur.execute("SELECT * FROM prompt_canary_guard_state WHERE environment=%s" + (" FOR UPDATE" if lock else ""), (self.environment,))
             row = await cur.fetchone()
         return ({"releaseId": row["release_id"], "consecutiveBreaches": row["consecutive_breaches"],
                  "reasons": decode(row["reasons_json"]), "updatedAt": row["updated_at"]} if row else
