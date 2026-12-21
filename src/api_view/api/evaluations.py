@@ -467,6 +467,34 @@ async def create_task(body: TaskRequest, response: Response, actor: str = Depend
     return await _workbench_action(workbench.create_task(body, actor,idempotency_key=idempotency_key))
 
 
+@router.get("/runs/{run_id}/retries")
+async def retry_history(run_id: str, response: Response, actor: str = Depends(require_user)):
+    wb = await _workbench_access(actor, response, action="RETRY_HISTORY")
+    return {"items": await wb.repository.retry_history(run_id)}
+
+
+class RetryFailedRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    categories: list[Literal["timeout", "model", "budget", "environment", "data", "prompt",
+                             "tool", "quality", "safety", "unknown"]] | None = Field(None, min_length=1, max_length=10)
+    expectedCount: int = Field(ge=1, strict=True)
+
+
+@router.post("/runs/{run_id}/retry-failed", status_code=202)
+async def retry_failed(run_id: str, body: RetryFailedRequest, response: Response,
+                       actor: str = Depends(require_user),
+                       idempotency_key: str = Header(min_length=8, max_length=128)):
+    workbench = await _workbench_access(actor, response, maintain=True, action="RUN_RETRY_FAILED")
+    try:
+        return await _workbench_action(workbench.retry_failed(
+            run_id, actor, categories=body.categories, expected_count=body.expectedCount,
+            idempotency_key=idempotency_key))
+    except RerunSourceNotFound as exc:
+        raise _error(404, str(exc)) from None
+    except PermissionError as exc:
+        raise _error(403, str(exc)) from None
+
+
 @router.post("/runs/{run_id}/rerun", status_code=202)
 async def rerun_evaluation(
     run_id: str,

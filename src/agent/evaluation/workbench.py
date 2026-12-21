@@ -12,7 +12,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 from typing import Literal
 
-from agent.evaluation.manifest import EvaluationRunManifest
+from agent.evaluation.manifest import EvaluationRunManifest, RetrySelection
 from agent.evaluation.repository import EvaluationRepository, EvaluationConflictError
 from agent.evaluation.rule_runner import load_default_inputs
 from agent.evaluation.schemas import EvaluationScenario, EvaluationSuite, publish_suite
@@ -275,6 +275,19 @@ class Workbench:
                 if prior["result_json"]:
                     saved=json.loads(prior["result_json"]) if isinstance(prior["result_json"],str) else prior["result_json"]
                     return EnqueuedIds(saved["ids"],saved.get("experimentId"))
+            if operation == "retry-failed":
+                source_id = manifests[0].retry.sourceRunId
+                await cur.execute("SELECT status FROM evaluation_runs WHERE run_id=%s FOR UPDATE", (source_id,))
+                if not await cur.fetchone():
+                    raise RerunSourceNotFound("原报告已不存在")
+                await cur.execute("""
+                    SELECT r.run_id FROM evaluation_audit_events a
+                    JOIN evaluation_runs r ON r.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.childRunId'))
+                    WHERE a.resource_type='EVALUATION_RUN' AND a.resource_id=%s AND a.action='RETRY_FAILED'
+                      AND r.status IN ('QUEUED','RUNNING') LIMIT 1 FOR UPDATE
+                    """, (source_id,))
+                if await cur.fetchone():
+                    raise EvaluationConflictError("该报告已有定向重跑任务，请等待完成")
             if failure_id:
                 await cur.execute("SELECT failure_id FROM evaluation_failures WHERE failure_id=%s FOR UPDATE", (failure_id,))
                 await cur.fetchone()
@@ -319,6 +332,14 @@ class Workbench:
                     "VALUES(%s,%s,'EVALUATION_RUN',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))",
                     (actor, action, run_id, json.dumps(metadata)),
                 )
+                if manifest.retry:
+                    await cur.execute(
+                        "INSERT INTO evaluation_audit_events(actor_user_id,action,resource_type,resource_id,"
+                        "outcome,metadata_json,created_at) VALUES(%s,'RETRY_FAILED','EVALUATION_RUN',%s,"
+                        "'SUCCESS',%s,UTC_TIMESTAMP(6))",
+                        (actor, manifest.retry.sourceRunId, json.dumps({"childRunId": run_id,
+                            "count": len(manifest.retry.samples)})),
+                    )
                 ids.append(run_id)
             if key:
                 saved={"ids":ids,"experimentId":manifests[0].experimentId}
@@ -395,10 +416,54 @@ class Workbench:
         ids = await self.enqueue(manifests, actor,key=idempotency_key,operation="experiment",body=body)
         return {"experimentId": ids.experiment_id, "baselineRunId": ids[0], "candidateRunId": ids[1], "status": "QUEUED"}
 
+    async def retry_failed(self, run_id: str, actor: str, *, categories: list[str] | None,
+                           expected_count: int, idempotency_key: str) -> dict:
+        from agent.authorization import PROMPT_MAINTAIN
+        from agent.evaluation.analysis import retry_plan
+
+        source = await self.repository.get_run(run_id)
+        if source is None:
+            raise RerunSourceNotFound("评测运行不存在")
+        if source["execution_mode"] == "prompt-candidate" and not await self.storage.has_capability(actor, PROMPT_MAINTAIN):
+            raise PermissionError("重跑提示词评测还需提示词维护权限")
+        body = {"runId": run_id, "categories": sorted(set(categories or [])), "count": expected_count}
+        saved = await self.cached_task(actor, "retry-failed", idempotency_key, body)
+        if saved:
+            return {"runId": saved["ids"][0], "sourceRunId": run_id, "sampleCount": expected_count}
+        report = await self.repository.get_report(run_id)
+        plan = retry_plan(report, categories)
+        if not plan["eligible"] or len(plan["samples"]) != expected_count:
+            raise EvaluationConflictError(plan["blockedReason"] or "可重跑的样本数不符，请刷新原报告")
+        inputs = load_default_inputs()[1]
+        deployment, fixtures = deployment_fingerprint(), digest(inputs)
+        manifest = await self._validated_rerun_input(source, deployment, fixtures)
+        if manifest.executionMode in {"rule-contract", "workflow-safety"} and manifest.runnerVersion != "workbench-v1":
+            from agent.evaluation.rule_runner import fixture_digest
+            if manifest.fixtureFingerprint != fixture_digest(inputs):
+                raise EvaluationConflictError("原运行的测试数据已变化，请新建评测")
+        if manifest.executionMode == "prompt-candidate" and (
+            manifest.deploymentFingerprint != deployment or manifest.fixtureFingerprint != fixtures
+            or manifest.modelConfigFingerprint != digest(model_config())
+            or (await self.prompts.get_version(manifest.promptVersion)).fingerprint != manifest.promptFingerprint
+        ):
+            raise EvaluationConflictError("提示词、模型或部署已变更，请重新评测")
+        from agent.evaluation.reporting import retry_usage
+        keys = {(s["scenarioId"], s["repetition"]) for s in plan["samples"]}
+        skipped = [case for case in report["cases"] if (case["scenarioId"], case["repetition"]) not in keys]
+        selection = RetrySelection(sourceRunId=run_id, sourceCount=len(report["cases"]), samples=plan["samples"],
+                                   skippedUsage=retry_usage(skipped, report["manifest"]))
+        # A diagnostic child is not another arm of the original experiment.
+        child = manifest.model_copy(update={"startedAt": _now(), "retry": selection,
+                                            "experimentId": None, "experimentArm": None})
+        ids = await self.enqueue([child], actor, key=idempotency_key, operation="retry-failed", body=body)
+        return {"runId": ids[0], "sourceRunId": run_id, "sampleCount": expected_count}
+
     async def rerun(self, run_id: str, actor: str, *, idempotency_key: str) -> dict:
         original = await self.repository.get_run(run_id)
         if original is None:
             raise RerunSourceNotFound("评测运行不存在")
+        if original["manifest"].get("retry"):
+            raise EvaluationConflictError("请从原报告重新选择失败样本")
         if original["status"] != "FAILED" or (original["result"] or {}).get("reason") != "worker_lease_retry_exhausted":
             raise EvaluationConflictError("只允许重新运行因多次失租而终止的评测")
         mode = original["execution_mode"]
@@ -418,15 +483,6 @@ class Workbench:
         failure_id = manifests[0].failureCaseId
         if paired and any(manifest.failureCaseId for manifest in manifests):
             raise EvaluationConflictError("配对实验的归档关联不一致，无法重新运行")
-        if failure_id:
-            async with self.storage.cursor() as cur:
-                await cur.execute(
-                    "SELECT 1 FROM evaluation_failure_replays WHERE run_id=%s AND failure_id=%s",
-                    (run_id, failure_id),
-                )
-                if await cur.fetchone() is None:
-                    raise EvaluationConflictError("原评测的失败案例关联不存在，无法重新运行")
-
         experiment_id = str(uuid4()) if paired else None
         started_at = _now()
         manifests = [
@@ -481,7 +537,15 @@ class Workbench:
             config = configuration_for(Variant(modelId=manifest.modelId))
             if manifest.promptFingerprint != bundle.fingerprint or manifest.modelConfigFingerprint != digest(config):
                 raise EvaluationConflictError("提示词或模型配置已变化，请使用当前配置新建评测")
-        if not manifest.failureCaseId:
+        if manifest.failureCaseId:
+            async with self.storage.cursor() as cur:
+                await cur.execute(
+                    "SELECT 1 FROM evaluation_failure_replays WHERE run_id=%s AND failure_id=%s",
+                    (run["run_id"], manifest.failureCaseId),
+                )
+                if await cur.fetchone() is None:
+                    raise EvaluationConflictError("原评测的失败案例关联不存在，无法重新运行")
+        else:
             from agent.evaluation.quality_loop import ensure_executable, governance
 
             info = await governance(self.storage, manifest.suiteId, manifest.suiteVersion)
