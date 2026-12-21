@@ -13,6 +13,8 @@ def evaluate_pair(baseline, candidate, stable, proposed, deployment):
     reasons, measures = [], {}
     for name, report, bundle in (("stable", baseline, stable), ("candidate", candidate, proposed)):
         manifest, aggregate = report.get("manifest", {}), report.get("aggregate", {})
+        if manifest.get("retry"):
+            reasons.append(f"{name}: 定向重跑不能用作发布依据")
         if report.get("status") != "COMPLETED" or report.get("executionMode") != "prompt-candidate":
             reasons.append(f"{name}: 需要已完成的真实提示词评测")
             failure = {"budget_exceeded": "模型调用或 Token 超出评测预算", "timeout": "评测超时", "candidate_runner_failure": "评测依赖或配置失败", "cancelled_or_claim_lost": "评测取消或 worker 租约失效"}.get(aggregate.get("reason"))

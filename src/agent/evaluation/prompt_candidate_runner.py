@@ -382,7 +382,7 @@ async def run_candidate_case(bundle, scenario, model, *, environment, budget=Non
                        "businessQuality": quality}}
 
 
-async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None, advisory_judge=False):
+async def run_prompt_candidate(bundle, suite, model, *, environment, provenance="fake", on_case=None, skill_variant="current", prices=None, advisory_judge=False, selected=None):
     assert_isolated_environment(environment)
     if provenance == "real-provider":
         from langchain_openai import ChatOpenAI
@@ -392,6 +392,8 @@ async def run_prompt_candidate(bundle, suite, model, *, environment, provenance=
     async with asyncio.timeout(1800):
         for scenario in suite.scenarios:
             for repetition in range(1, scenario.repetitions + 1):
+                if selected is not None and (scenario.id, repetition) not in selected:
+                    continue
                 budget = ExecutionBudget(200000 - output_tokens, prices=prices)
                 started = time.perf_counter()
                 try:

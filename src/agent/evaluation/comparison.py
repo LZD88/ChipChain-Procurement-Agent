@@ -19,6 +19,8 @@ def _manifest(report):
 
 def ensure_compatible(baseline, candidate):
     before, after = _manifest(baseline), _manifest(candidate)
+    if before.get("retry") or after.get("retry"):
+        raise IncompatibleRunsError("定向重跑只用于排查，不能参与整轮比较")
     for key in ("suiteId", "suiteVersion", "fixtureVersion", "fixtureFingerprint", "executionMode"):
         if before.get(key) != after.get(key):
             raise IncompatibleRunsError(f"evaluation runs are incompatible: {key} differs")

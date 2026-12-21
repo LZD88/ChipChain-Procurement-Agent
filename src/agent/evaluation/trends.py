@@ -145,7 +145,8 @@ async def read_trend(storage, *, suite_id=None, limit=20):
             "JSON_EXTRACT(r.result_json,'$.metrics') AS metrics_json "
             "FROM evaluation_runs r JOIN evaluation_suite_versions s "
             "ON s.suite_id=r.suite_id AND s.version=r.suite_version "
-            "WHERE r.status='COMPLETED' AND r.finished_at IS NOT NULL" + where +
+            "WHERE r.status='COMPLETED' AND r.finished_at IS NOT NULL "
+            "AND JSON_EXTRACT(r.manifest_json,'$.retry') IS NULL" + where +
             " ORDER BY r.created_at DESC,r.run_id DESC LIMIT %s", parameters,
         )
         latest = list(await cursor.fetchall())

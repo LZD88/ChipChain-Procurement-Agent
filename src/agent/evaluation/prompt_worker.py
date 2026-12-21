@@ -29,7 +29,9 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
             return False
     async def execute():
         assert_isolated_environment(environment)
+        from agent.evaluation.manifest import selected_attempts
         manifest = run["manifest"]
+        selected = selected_attempts(manifest)
         experiment = run["execution_mode"] == "experiment"
         if manifest.get("deploymentFingerprint") != deployment_fingerprint():
             raise ValueError("deployment changed since evaluation was queued")
@@ -67,15 +69,16 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
             if not await repository.persist_candidate(run_id, token, case=case):
                 raise asyncio.CancelledError()
         report = await run_prompt_candidate(bundle, suite, model, environment=environment,
-                                            provenance="real-provider", on_case=persist,
+                                            provenance="real-provider", on_case=persist, selected=selected,
                                             prices=manifest.get('priceConfiguration',{}),advisory_judge=manifest.get('advisoryJudge',False),
                                             skill_variant=manifest.get("skillVariant", "current") if experiment else "current")
         report["executionMode"] = run["execution_mode"]
         persisted = await repository.get_report(run_id)
         from agent.evaluation.rule_runner import run_rule_contract
         from agent.evaluation.workflow_runner import run_workflow_safety
-        rules = run_rule_contract() if not experiment else None
-        safety = await run_workflow_safety(environment=environment) if not experiment else None
+        full_release = not experiment and selected is None
+        rules = run_rule_contract() if full_release else None
+        safety = await run_workflow_safety(environment=environment) if full_release else None
         report.update(workerConfirmed=True, evidenceFingerprint=digest(persisted["cases"]),
                       contractEvidence={"rule": rules, "safety": safety},
                       budgetVersion="prompt-budget-v1", caseTimeoutSeconds=60,

@@ -12,6 +12,39 @@ from agent.evidence_sanitizer import reject_secret_bearing
 from agent.policies.canonical import canonical_json
 
 
+class RetrySample(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    scenarioId: str = Field(pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
+    repetition: int = Field(ge=1, le=20)
+    status: Literal["FAILED", "TIMED_OUT", "DEPENDENCY_ERROR", "SETUP_ERROR"]
+    category: str = Field(pattern=r"^[a-z]+$", max_length=32)
+
+
+class RetrySelection(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    sourceRunId: str = Field(min_length=1, max_length=36)
+    sourceCount: int = Field(ge=1)
+    skippedUsage: dict | None = Field(None, exclude_if=lambda value: value is None)
+    samples: tuple[RetrySample, ...] = Field(min_length=1)
+
+    def keys(self):
+        return {(item.scenarioId, item.repetition) for item in self.samples}
+
+
+def selected_attempts(manifest: dict) -> set[tuple[str, int]] | None:
+    if "retry" not in manifest:
+        return None
+    retry = RetrySelection.model_validate(manifest["retry"])
+    keys = retry.keys()
+    if len(keys) != len(retry.samples) or len(keys) > retry.sourceCount:
+        raise ValueError("无效的重跑样本范围")
+    data = dict(manifest)
+    fingerprint = data.pop("manifestFingerprint", None)
+    if EvaluationRunManifest.model_validate(data).fingerprint() != fingerprint:
+        raise ValueError("重跑任务清单已变化")
+    return keys
+
+
 class EvaluationRunManifest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -47,6 +80,8 @@ class EvaluationRunManifest(BaseModel):
     priceConfiguration: dict = Field(default_factory=dict)
     priceFingerprint: str | None = None
     advisoryJudge: bool = False
+    # Omit an absent selection to preserve fingerprints of historical runs.
+    retry: RetrySelection | None = Field(None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="before")
     @classmethod

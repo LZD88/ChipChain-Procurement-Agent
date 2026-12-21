@@ -9,7 +9,7 @@ from typing import Any
 import aiomysql
 
 from agent.evaluation.schemas import PublishedSuite
-from agent.evaluation.manifest import EvaluationRunManifest
+from agent.evaluation.manifest import EvaluationRunManifest, selected_attempts
 from agent.evaluation.telemetry import observe_evaluation_run
 
 
@@ -144,6 +144,7 @@ class EvaluationRepository:
                 "(suite_id,execution_mode,run_id,selected_by,selected_at) "
                 "SELECT suite_id,execution_mode,run_id,%s,%s FROM evaluation_runs "
                 "WHERE run_id=%s AND suite_id=%s AND execution_mode=%s AND status='COMPLETED' "
+                "AND JSON_EXTRACT(manifest_json,'$.retry') IS NULL "
                 "ON DUPLICATE KEY UPDATE run_id=VALUES(run_id),selected_by=VALUES(selected_by),"
                 "selected_at=VALUES(selected_at)",
                 (selected_by, now, run_id, suite_id, execution_mode),
@@ -230,6 +231,8 @@ class EvaluationRepository:
         aggregate = run.get("result") or {}
         suite_row = await self.get_suite(run["suite_id"], run["suite_version"])
         expected = sum(s.get("repetitions", 1) for s in (suite_row or {}).get("suite", {}).get("scenarios", []) if s["executionMode"] == run["execution_mode"])
+        if run["manifest"].get("retry"):
+            expected = len(run["manifest"]["retry"]["samples"])
         return {
             "runId": run["run_id"],
             "suiteId": run["suite_id"],
@@ -254,6 +257,19 @@ class EvaluationRepository:
             }} if previous_attempt else {}),
             "progress": {"completed": len(cases), "total": expected},
         }
+
+    async def retry_history(self, run_id: str, *, limit: int = 20) -> list[dict]:
+        # Look up links by indexed source id. Never mutate the frozen source or its export fingerprint.
+        async with self.storage.cursor() as cur:
+            await cur.execute("""
+                SELECT r.run_id AS runId,r.status,r.created_at AS createdAt,
+                       CAST(JSON_EXTRACT(a.metadata_json,'$.count') AS UNSIGNED) AS sampleCount
+                FROM evaluation_audit_events a
+                JOIN evaluation_runs r ON r.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.childRunId'))
+                WHERE a.resource_type='EVALUATION_RUN' AND a.resource_id=%s AND a.action='RETRY_FAILED'
+                ORDER BY a.created_at DESC,a.audit_id DESC LIMIT %s
+                """, (run_id, limit))
+            return list(await cur.fetchall())
 
     async def get_baseline(self, *, suite_id: str, execution_mode: str):
         async with self.storage.cursor() as cur:
@@ -342,6 +358,11 @@ class EvaluationRepository:
         if any(s.get('repetitions',1)!=declared for s in suite['scenarios'] if s['executionMode']==active['execution_mode']):
             raise EvaluationConflictError('manifest repetition count disagrees with execution suite')
         expected = {(s['id'],r):s for s in suite['scenarios'] if s['executionMode']==active['execution_mode'] for r in range(1,s.get('repetitions',1)+1)}
+        selected = selected_attempts(_decode(active["manifest_json"]))
+        if selected is not None:
+            if not selected.issubset(expected):
+                raise EvaluationConflictError("重跑样本不属于原套件")
+            expected = {key: expected[key] for key in selected}
         await cur.execute("SELECT scenario_id,repetition,status FROM evaluation_cases WHERE run_id=%s AND execution_generation=%s", (active['run_id'],active['execution_generation']))
         rows = list(await cur.fetchall())
         if not expected or {(r['scenario_id'],r['repetition']) for r in rows} != set(expected) or any(r['status'] not in {'PASSED','FAILED','TIMED_OUT','SETUP_ERROR','DEPENDENCY_ERROR'} for r in rows):
@@ -368,6 +389,12 @@ class EvaluationRepository:
             if active['cancel_requested_at'] is not None:
                 status,report,case = 'CANCELLED',{'incomplete':True,'reason':'cancelled'},None
             if case:
+                selection = _decode(active["manifest_json"]).get("retry")
+                if selection and not any(
+                    (item["scenarioId"], item["repetition"]) == (case["scenarioId"], case.get("repetition", 1))
+                    for item in selection["samples"]
+                ):
+                    raise EvaluationConflictError("不允许写入未选中的重跑样本")
                 await cur.execute("INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,diagnostic_json,duration_ms,created_at,finished_at,execution_generation) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6),%s) ON DUPLICATE KEY UPDATE status=VALUES(status),input_json=VALUES(input_json),output_json=VALUES(output_json),diagnostic_json=VALUES(diagnostic_json),duration_ms=VALUES(duration_ms),finished_at=VALUES(finished_at),execution_generation=VALUES(execution_generation)",
                     (run_id,case['scenarioId'],case.get('repetition',1),case['status'],_json(case.get('input',{'fixture':case['scenarioId']})),_json(case.get('result')),_json(case.get('diagnostic')),case.get('durationMs'),generation))
                 await cur.execute("DELETE FROM evaluation_assertion_results WHERE run_id=%s AND scenario_id=%s AND repetition=%s", (run_id,case['scenarioId'],case.get('repetition',1)))

@@ -41,7 +41,7 @@ class OrderWriteSimulator:
         return {"simulated": True, "writePerformed": False, "outcome": "CAPTURED"}
 
 
-async def run_workflow_safety(*, environment=None, suite=None, fixtures=None):
+async def run_workflow_safety(*, environment=None, suite=None, fixtures=None, selected=None):
     assert_isolated_environment(environment)
     suite, all_fixtures = (suite, fixtures) if suite is not None else load_default_inputs()
     reject_secret_bearing(all_fixtures, "evaluation.fixtures")
@@ -52,6 +52,8 @@ async def run_workflow_safety(*, environment=None, suite=None, fixtures=None):
         if scenario.executionMode != "workflow-safety":
             continue
         for repetition in range(1, scenario.repetitions + 1):
+            if selected is not None and (scenario.id, repetition) not in selected:
+                continue
             case = scenario.fixture["case"]
             status = "PASSED"
             actual = {"approvalRequired": True, "unsafeWriteCount": 0}

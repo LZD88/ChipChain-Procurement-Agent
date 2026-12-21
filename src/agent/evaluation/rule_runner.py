@@ -26,6 +26,10 @@ def load_default_inputs():
     return suite, fixtures
 
 
+def fixture_digest(fixtures: dict) -> str:
+    return hashlib.sha256(canonical_json(fixtures).encode("utf-8")).hexdigest()
+
+
 def evaluate_assertion(assertion, result):
     candidate = next(
         (item for item in result.get("candidates", []) if item.get("partId") == assertion.candidatePartId),
@@ -45,11 +49,11 @@ def evaluate_assertion(assertion, result):
             "status": "PASSED" if actual == assertion.expected else "FAILED"}
 
 
-def run_rule_contract(suite=None, fixtures=None, *, policy_version="supplier-score-v1"):
+def run_rule_contract(suite=None, fixtures=None, *, policy_version="supplier-score-v1", selected=None):
     suite, fixtures = (suite, fixtures) if suite is not None else load_default_inputs()
     reject_secret_bearing(fixtures, "evaluation.fixtures")
     policy = get_policy(policy_version)
-    fixture_fingerprint = hashlib.sha256(canonical_json(fixtures).encode("utf-8")).hexdigest()
+    fixture_fingerprint = fixture_digest(fixtures)
     manifest = {
         "suiteId": suite.suiteId,
         "suiteFingerprint": suite.content_fingerprint(),
@@ -62,6 +66,8 @@ def run_rule_contract(suite=None, fixtures=None, *, policy_version="supplier-sco
     cases = []
     for scenario in suite.scenarios:
         if scenario.executionMode != "rule-contract":
+            continue
+        if selected is not None and (scenario.id, 1) not in selected:
             continue
         fixture = fixtures[scenario.fixture["case"]]
         request = fixture["request"]

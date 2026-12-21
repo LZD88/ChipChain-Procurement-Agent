@@ -112,6 +112,13 @@ async def _execute_claimed(repository, run, *, environment=None, lease_seconds=1
                     or run["manifest"]["suiteFingerprint"] != suite.content_fingerprint()
                     or run["manifest"]["fixtureFingerprint"] != digest(fixtures)):
                 raise ValueError("queued evaluation inputs changed")
+        elif run["manifest"].get("retry"):
+            from agent.evaluation.rule_runner import fixture_digest
+            if (run["manifest"]["fixtureFingerprint"] != fixture_digest(fixtures)
+                    or run["manifest"]["suiteFingerprint"] != suite.content_fingerprint()):
+                raise ValueError("queued retry inputs changed")
+        from agent.evaluation.manifest import selected_attempts
+        selected = selected_attempts(run["manifest"])
         configured_repetitions = {
             scenario.repetitions
             for scenario in suite.scenarios
@@ -121,11 +128,11 @@ async def _execute_claimed(repository, run, *, environment=None, lease_seconds=1
             raise ValueError("run manifest repetition count does not match the published suite")
         if run["execution_mode"] == "rule-contract":
             report = await asyncio.to_thread(run_rule_contract,
-                suite, fixtures, policy_version=run["manifest"]["policyVersion"])
+                suite, fixtures, policy_version=run["manifest"]["policyVersion"], selected=selected)
             await asyncio.sleep(0)
         elif run["execution_mode"] == "workflow-safety":
             report = await run_workflow_safety(
-                environment=environment, suite=suite, fixtures=fixtures,
+                environment=environment, suite=suite, fixtures=fixtures, selected=selected,
             )
         else:
             raise ValueError("unsupported execution mode")

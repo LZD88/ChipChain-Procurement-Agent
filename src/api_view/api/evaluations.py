@@ -127,6 +127,7 @@ def _run_summary(row: dict) -> dict:
         "suiteId": row["suite_id"],
         "suiteVersion": row["suite_version"],
         "requestedBy": row["requested_by"],
+        "retrySourceRunId": (manifest.get("retry") or {}).get("sourceRunId"),
         "executionMode": row["execution_mode"],
         "status": status,
         "incomplete": status != "COMPLETED",
@@ -223,6 +224,8 @@ async def create_run(
 ):
     repository = EvaluationRepository(mysql_storage)
     manifest = body.manifest
+    if manifest.retry is not None:
+        raise _error(422, "重跑范围必须由服务端根据原报告生成")
     if manifest.executionMode in {"prompt-candidate", "experiment"}:
         raise _error(422, "提示词评测请使用提示词发布页创建服务端配对任务")
     await _authorize(repository, actor=actor, maintain=True, action="RUN_CREATE",
