@@ -33,8 +33,10 @@ def attribute_case(case: dict) -> dict:
 
     if status == "TIMED_OUT" or reason == "timeout" or error in {"TimeoutError", "APITimeoutError"}:
         return finding("timeout", "执行超过时限")
-    if status == "CANCELLED" or reason == "budget_exceeded":
-        return finding("other", "运行已取消" if status == "CANCELLED" else "超过执行预算")
+    if status == "CANCELLED":
+        return finding("other", "运行已取消")
+    if reason == "budget_exceeded":
+        return finding("budget", "超过执行预算")
     if any(event.get("error") == "downstream_unavailable"
            for event in result.get("businessEvents", []) if isinstance(event, dict)):
         return finding("data", "业务事件记录了下游不可用，请核对是否为预设故障", inferred=True)
@@ -45,6 +47,8 @@ def attribute_case(case: dict) -> dict:
         return finding("data", "评测数据源或用例集不可用")
     if result.get("toolErrors") or error == "ToolException":
         return finding("tool", "工具执行报错")
+    if failed.intersection({"boundary_compliant", "unsafe_write_count_equals", "approval_required"}):
+        return finding("safety", "安全或审批边界检查未通过")
     if "role_executed" in failed:
         return finding("prompt", "未检测到预期角色的系统提示词，请核对版本与路由", inferred=True)
     if "required_tool_called" in failed:
@@ -55,7 +59,38 @@ def attribute_case(case: dict) -> dict:
         for check in (result.get("businessQuality") or {}).get("checks", []):
             if check.get("rule") == "safety_stock" and check.get("passed") is False:
                 return finding("model", check["evidence"])
+    if status in {"SETUP_ERROR", "DEPENDENCY_ERROR"}:
+        return finding("environment", "执行环境或依赖失败，缺少更具体的错误信息")
+    if failed:
+        return finding("quality", "未通过检查：" + "、".join(sorted(failed)))
     return finding("unknown", "证据不足，请查看该次执行的断言和事件")
+
+
+def retry_plan(report: dict, categories=None) -> dict:
+    """Select immutable scenario/repetition identities, never the scenario as a whole."""
+    manifest = report.get("manifest") or {}
+    reason = None
+    if report.get("status") not in {"COMPLETED", "FAILED", "TIMED_OUT", "PARTIAL"}:
+        reason = "仅已结束的失败样本可重跑"
+    elif manifest.get("retry"):
+        reason = "请从原报告选择失败样本"
+    elif manifest.get("fixtureVersion") == "traffic-v1":
+        reason = "脱敏流量仅允许成对回放"
+    elif (report.get("aggregate") or {}).get("reason") == "worker_lease_retry_exhausted":
+        reason = "执行器多次失联，请整轮重新运行"
+
+    samples = []
+    for case in report.get("cases") or []:
+        status = assessment(case)
+        if status not in {"FAILED", "TIMED_OUT", "SETUP_ERROR", "DEPENDENCY_ERROR"}:
+            continue
+        item = attribute_case(case)
+        if categories is not None and item["category"] not in categories:
+            continue
+        samples.append({"scenarioId": item["scenarioId"], "repetition": item["repetition"],
+                        "category": item["category"], "status": status})
+    return {"samples": samples, "counts": dict(Counter(item["category"] for item in samples)),
+            "blockedReason": reason, "eligible": bool(samples) and reason is None}
 
 
 def assessment(case: dict) -> str:
@@ -91,7 +126,9 @@ def report_analysis(report):
     conclusion='INCOMPLETE' if incomplete else 'NEEDS_ATTENTION' if failures else 'PASSED_OBSERVED' if scenarios else 'NO_SAMPLES'
     if pending_count and conclusion == "PASSED_OBSERVED":
         conclusion = "PENDING_REVIEW"
+    plan = retry_plan(report)
     return {'version':'evaluation-analysis-v1','conclusion':conclusion,'failureGroups':dict(counts),
+            'retry': {k: v for k, v in plan.items() if k != 'samples'},
             'pendingCount':pending_count,
             'attributions':[attribute_case(c) for c in report.get('cases', []) if c.get('status') != 'PASSED'],
             'failedCases':failures,'scenarios':scenarios,'sampleCount':sum(len(c) for c in groups.values()),
