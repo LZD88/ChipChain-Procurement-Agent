@@ -13,6 +13,13 @@ from agent.evaluation.manifest import EvaluationRunManifest, selected_attempts
 from agent.evaluation.telemetry import observe_evaluation_run
 
 
+def evaluation_time(value: datetime | None) -> datetime | None:
+    """MySQL DATETIME columns in evaluation_runs are UTC, including historical runs."""
+    if value is None:
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
@@ -245,10 +252,10 @@ class EvaluationRepository:
             "metrics": aggregate.get("metrics", []),
             "aggregate": aggregate,
             "cases": cases,
-            "createdAt": run.get("created_at"),
-            "startedAt": run.get("started_at"),
-            "finishedAt": run.get("finished_at"),
-            "cancelRequestedAt": run.get("cancel_requested_at"),
+            "createdAt": evaluation_time(run.get("created_at")),
+            "startedAt": evaluation_time(run.get("started_at")),
+            "finishedAt": evaluation_time(run.get("finished_at")),
+            "cancelRequestedAt": evaluation_time(run.get("cancel_requested_at")),
             **({"retryNotBefore": retry_at.replace(tzinfo=timezone.utc), "waitingRetry": retry_at > run["report_at"]}
                if retry_at is not None and run["status"] == "QUEUED" else {}),
             **({"previousAttempt": {
@@ -269,7 +276,7 @@ class EvaluationRepository:
                 WHERE a.resource_type='EVALUATION_RUN' AND a.resource_id=%s AND a.action='RETRY_FAILED'
                 ORDER BY a.created_at DESC,a.audit_id DESC LIMIT %s
                 """, (run_id, limit))
-            return list(await cur.fetchall())
+            return [{**row, "createdAt": evaluation_time(row["createdAt"])} for row in await cur.fetchall()]
 
     async def get_baseline(self, *, suite_id: str, execution_mode: str):
         async with self.storage.cursor() as cur:

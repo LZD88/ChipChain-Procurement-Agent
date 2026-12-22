@@ -17,7 +17,7 @@ from agent.evaluation.comparison import (
 )
 from agent.evaluation.manifest import EvaluationRunManifest
 from agent.evaluation.reporting import portable_report, render_markdown
-from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository
+from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository, evaluation_time
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.mysql_storage import mysql_storage
 from agent.evaluation.workbench import TrafficReplayRequest
@@ -131,10 +131,10 @@ def _run_summary(row: dict) -> dict:
         "executionMode": row["execution_mode"],
         "status": status,
         "incomplete": status != "COMPLETED",
-        "createdAt": row.get("created_at"),
-        "startedAt": row.get("started_at"),
-        "finishedAt": row.get("finished_at"),
-        "cancelRequestedAt": row.get("cancel_requested_at"),
+        "createdAt": evaluation_time(row.get("created_at")),
+        "startedAt": evaluation_time(row.get("started_at")),
+        "finishedAt": evaluation_time(row.get("finished_at")),
+        "cancelRequestedAt": evaluation_time(row.get("cancel_requested_at")),
         "variant": {key: manifest.get(key) for key in ("modelId", "promptVersion", "skillVariant", "codeRevision", "experimentId", "experimentArm")},
     }
 
