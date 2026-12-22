@@ -101,15 +101,43 @@ class PromptReleaseService(PromptRepository):
             environment="isolated-test", executionMode="prompt-candidate", deploymentFingerprint=deployment,
             startedAt=now(), repetitionCount=3,accountingVersion='invocation-v2',accountingScope='agent-only',
             priceConfiguration=prices,priceFingerprint=UsageRecorder(prices=prices).price_fingerprint)
+        manifests = {
+            arm: EvaluationRunManifest(**common, promptVersion=bundle.version, promptFingerprint=bundle.fingerprint)
+            for arm, bundle in (("stable", stable), ("candidate", candidate))
+        }
         pair = {}
         async with self.storage.cursor(transaction=True) as cur:
-            for arm, bundle in (("stable", stable), ("candidate", candidate)):
-                manifest = EvaluationRunManifest(**common, promptVersion=bundle.version, promptFingerprint=bundle.fingerprint)
+            # Serialize creation before the first consistent read, including requests from other workers.
+            current = await self.state(cur=cur, lock=True)
+            if current["stable"] != stable.version:
+                raise ReleaseConflict("正式版本已变化，请刷新后重新测试")
+            await cur.execute("""
+                SELECT s.run_id AS stable_id, c.run_id AS candidate_id,
+                       s.manifest_json AS stable_manifest, c.manifest_json AS candidate_manifest
+                FROM prompt_management_audit a
+                JOIN evaluation_runs s ON s.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.stableRunId'))
+                JOIN evaluation_runs c ON c.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.candidateRunId'))
+                WHERE a.action='PAIR_CREATE' AND a.outcome='SUCCESS'
+                  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.environment')), 'local')=%s
+                  AND (s.status IN ('QUEUED','RUNNING') OR c.status IN ('QUEUED','RUNNING'))
+                ORDER BY a.id DESC
+                """, (self.environment,))
+            for existing in await cur.fetchall():
+                matches = True
+                for arm, manifest in manifests.items():
+                    saved = decode(existing[arm + "_manifest"])
+                    requested = manifest.model_dump(mode="json")
+                    if any(saved.get(k) != value for k, value in requested.items() if k != "startedAt"):
+                        matches = False
+                        break
+                if matches:
+                    return {"stableRunId": existing["stable_id"], "candidateRunId": existing["candidate_id"]}
+            for arm, manifest in manifests.items():
                 run_id = str(uuid4())
                 await cur.execute("INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,manifest_json,created_at) VALUES(%s,%s,1,%s,'prompt-candidate','QUEUED',%s,UTC_TIMESTAMP(6))",
                     (run_id, suite.suiteId, actor, canonical({**manifest.model_dump(mode="json"), "manifestFingerprint": manifest.fingerprint()})))
                 pair[arm + "RunId"] = run_id
-            await self.audit(actor, "PAIR_CREATE", "SUCCESS", pair, cur=cur)
+            await self.audit(actor, "PAIR_CREATE", "SUCCESS", {**pair, "environment": self.environment}, cur=cur)
         return pair
 
     async def gate(self, stable_run, candidate_run, actor):
