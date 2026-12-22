@@ -92,7 +92,7 @@ def _segments(runs, by_run):
                 reasons.append("场景样本已变化")
         if not series or reasons or previous_basis is None:
             series.append({"breakReasons": reasons, "points": [], "repeatedFailures": []})
-            counters.append(Counter())
+            counters.append((Counter(), Counter()))
             previous_latency_basis = previous_cost_basis = None
 
         latency = metrics.get("latency_distribution") or {}
@@ -122,15 +122,23 @@ def _segments(runs, by_run):
             "variant": {key: manifest.get(key) for key in ("modelId", "promptVersion", "skillVariant", "codeRevision")},
         }
         series[-1]["points"].append(point)
-        counters[-1].update({case["scenario_id"] for case in cases if case["status"] == "FAILED"})
+        failed, interrupted = counters[-1]
+        # A scenario can have both an incorrect answer and an execution error in one run.
+        failed.update({c["scenario_id"] for c in cases if c["status"] == "FAILED" and not execution_error(c)})
+        interrupted.update({
+            c["scenario_id"] for c in cases
+            if c["status"] in {"TIMED_OUT", "DEPENDENCY_ERROR", "SETUP_ERROR"}
+            or (c["status"] == "FAILED" and execution_error(c))
+        })
         previous_basis = basis if complete_basis and sample_count else None
         previous_cases = cases_key
         previous_latency_basis, previous_cost_basis = latency_basis, cost_basis
 
-    for segment, failures in zip(series, counters):
-        repeated = sorted(((name, count) for name, count in failures.items() if count > 1),
-                          key=lambda entry: (-entry[1], entry[0]))
-        segment["repeatedFailures"] = [{"scenarioId": name, "failedRuns": count} for name, count in repeated[:8]]
+    for segment, counts in zip(series, counters):
+        for field, failures in zip(("repeatedFailures", "repeatedExecutionErrors"), counts):
+            repeated = sorted(((name, count) for name, count in failures.items() if count > 1),
+                              key=lambda entry: (-entry[1], entry[0]))
+            segment[field] = [{"scenarioId": name, "failedRuns": count} for name, count in repeated[:8]]
     return series
 
 
