@@ -1,6 +1,6 @@
 """Owner-scoped diagnostics. Cross-user access requires an explicit capability."""
 import json
-from datetime import datetime,timezone
+from datetime import datetime,timezone,timedelta
 from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from agent.diagnostics import FIRST_ANSWER_TARGETS
@@ -109,3 +109,18 @@ async def detail(request_id: str, response: Response, actor: str = Depends(requi
         row = await cur.fetchone()
     if not row: raise HTTPException(404,"请求记录不存在或已超过保留期")
     return json.loads(row["summary_json"]) if isinstance(row["summary_json"],str) else row["summary_json"]
+
+@router.get("/slowdown")
+async def slowdown_evidence(start: datetime, end: datetime, response: Response,
+                            actor: str = Depends(require_user), all_users: bool = False):
+    from agent.slowdown import slowdown
+    response.headers["Cache-Control"] = "no-store"
+    if all_users and not await mysql_storage.has_capability(actor, "diagnostics:view"):
+        raise HTTPException(403, "未开通跨用户请求诊断权限")
+    if not start.tzinfo or not end.tzinfo:
+        raise HTTPException(422, "请指定时区")
+    left, right = (v.astimezone(timezone.utc).replace(tzinfo=None) for v in (start,end))
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    if left >= right or left - (right-left) < now - timedelta(days=7) or right > now + timedelta(minutes=1):
+        raise HTTPException(422, "两个对比时段必须在近七天内")
+    return await slowdown(mysql_storage, actor, left, right, all_users)

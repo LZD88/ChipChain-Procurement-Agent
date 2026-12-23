@@ -102,7 +102,9 @@ class OpenSandboxBackend(BaseSandbox):
         """
         effective_timeout = timeout if timeout is not None else self._default_timeout
         wrapped = self._wrap_command(command)
-        return await self._aexecute_via_polling(wrapped, timeout=effective_timeout)
+        from agent.diagnostics import current_stage
+        with current_stage("sandbox"):
+            return await self._aexecute_via_polling(wrapped, timeout=effective_timeout)
 
     async def _aexecute_via_polling(
             self,
