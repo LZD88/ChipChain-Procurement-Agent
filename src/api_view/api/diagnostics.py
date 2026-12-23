@@ -5,6 +5,8 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from agent.diagnostics import FIRST_ANSWER_TARGETS
 from agent.cost_analysis import cost_analysis, cost_requests
+from agent.usage_budgets import BudgetRule, daily_budgets, set_budget
+from fastapi import Header
 from agent.mysql_storage import mysql_storage
 from api_view.auth import require_user
 
@@ -124,3 +126,18 @@ async def slowdown_evidence(start: datetime, end: datetime, response: Response,
     if left >= right or left - (right-left) < now - timedelta(days=7) or right > now + timedelta(minutes=1):
         raise HTTPException(422, "两个对比时段必须在近七天内")
     return await slowdown(mysql_storage, actor, left, right, all_users)
+
+@router.get("/budgets")
+async def budgets(response: Response, actor: str = Depends(require_user)):
+    response.headers["Cache-Control"] = "no-store"
+    return await daily_budgets(mysql_storage, actor)
+
+
+@router.put("/budgets")
+async def update_budget(rule: BudgetRule, response: Response, actor: str = Depends(require_user),
+                        x_requested_with: str = Header("")):
+    response.headers["Cache-Control"] = "no-store"
+    if x_requested_with != "DeepAgent":
+        raise HTTPException(403, "请在观测中心设置预算")
+    await set_budget(mysql_storage, actor, rule)
+    return await daily_budgets(mysql_storage, actor)

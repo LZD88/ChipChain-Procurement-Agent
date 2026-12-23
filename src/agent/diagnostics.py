@@ -31,7 +31,9 @@ MODEL_CALLS = Counter("agent_model_calls_v2_total", "Accounting coverage", ("mod
 MODEL_COST = Counter("agent_model_known_cost_v2_total", "Known cost subtotal by currency; consult coverage", ("currency",))
 COST_COVERAGE = Counter("agent_model_cost_coverage_v2_total", "Requests by cost completeness", ("state",))
 DIAGNOSTIC_WRITES = Counter("agent_diagnostic_writes_total", "Diagnostic exporter outcomes", ("outcome",))
-DDL = {"agent_request_diagnostics": """CREATE TABLE IF NOT EXISTS agent_request_diagnostics (
+from agent.usage_budgets import DDL as BUDGET_DDL
+
+DDL = {"agent_usage_budgets": BUDGET_DDL, "agent_request_diagnostics": """CREATE TABLE IF NOT EXISTS agent_request_diagnostics (
  request_id CHAR(36) PRIMARY KEY, owner_user_id VARCHAR(32) NOT NULL,
  thread_id VARCHAR(150) NULL, route VARCHAR(24) NOT NULL, outcome VARCHAR(24) NOT NULL,
  duration_seconds DOUBLE NOT NULL, summary_json JSON NOT NULL,
