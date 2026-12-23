@@ -7,6 +7,7 @@ from math import isfinite
 
 from agent.evaluation.analysis import execution_error
 from agent.evaluation.metrics import report_metrics
+from agent.evaluation.analysis import sample_summary
 
 
 MAX_RUNS = 30
@@ -75,7 +76,7 @@ def _segments(runs, by_run):
         metrics = {metric["name"]: metric for metric in _json(run["metrics_json"], [])}
         cases = by_run[run["run_id"]]
         sample_count = len(cases)
-        pending = sum(c["status"] == "PASSED" and bool(c.get("pending")) for c in cases)
+        summary = sample_summary(cases)
         basis = tuple(manifest.get(key) for key, _ in BASIS_FIELDS)
         cases_key = frozenset((case["scenario_id"], case["repetition"]) for case in cases)
         complete_basis = all(manifest.get(key) is not None for key in REQUIRED_BASIS_FIELDS)
@@ -114,8 +115,7 @@ def _segments(runs, by_run):
             "runId": run["run_id"], "suiteId": run["suite_id"], "suiteTitle": run["title"],
             "suiteVersion": run["suite_version"], "executionMode": run["execution_mode"],
             "createdAt": beginning.isoformat(), "sampleCount": sample_count,
-            "passedCount": sum(case["status"] == "PASSED" for case in cases) - pending,
-            "pendingCount": pending, "ratedCount": sample_count - pending,
+            **{key: summary[key] for key in ("passedCount", "pendingCount", "ratedCount", "executionErrorCount")},
             "p95Ms": p95 if latency_basis else None, "cost": cost,
             "latencyConnects": latency_basis is not None and latency_basis == previous_latency_basis,
             "costConnects": cost_basis is not None and cost_basis == previous_cost_basis,

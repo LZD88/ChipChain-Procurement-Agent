@@ -97,7 +97,7 @@ def assessment(case: dict) -> str:
     """Keep execution evidence intact, with failed checks taking precedence."""
     status = case.get("status", "UNKNOWN")
     quality = (case.get("result") or {}).get("businessQuality") or {}
-    if status == "PASSED" and (quality.get("pending") or any(
+    if status == "PASSED" and (case.get("pending") or quality.get("pending") or any(
         a.get("type") == "business_contract" and a.get("status") == "NOT_EVALUATED"
         for a in case.get("assertions", [])
     )):
@@ -105,20 +105,23 @@ def assessment(case: dict) -> str:
     return status
 
 
+def sample_summary(cases):
+    valid = [case for case in cases if not execution_error(case)]
+    answers = [case for case in valid if assessment(case) != "PENDING_REVIEW"]
+    rated = len(answers)
+    passed = sum(c["status"] == "PASSED" for c in answers)
+    outcomes = {(c["status"], str((c.get("result") or {}).get("recommendedPartId"))) for c in answers}
+    return {"sampleCount": len(cases), "pendingCount": len(valid) - rated,
+            "executionErrorCount": len(cases) - len(valid), "ratedCount": rated,
+            "passedCount": passed, "passRate": passed/rated if rated else None,
+            "interval": wilson(passed, rated), "hasVariation": len(outcomes) > 1 if rated > 1 else None,
+            "sufficient": rated >= 5}
+
+
 def report_analysis(report):
     groups=defaultdict(list)
     for case in report.get('cases',[]):groups[case['scenarioId']].append(case)
-    scenarios=[]
-    for scenario,cases in sorted(groups.items()):
-        passed = sum(assessment(c) == "PASSED" for c in cases)
-        pending = sum(assessment(c) == "PENDING_REVIEW" for c in cases)
-        rated = len(cases) - pending
-        outcomes = {(c.get('status'), str((c.get('result') or {}).get('recommendedPartId')))
-                    for c in cases if assessment(c) != 'PENDING_REVIEW'}
-        scenarios.append({'scenarioId':scenario,'sampleCount':len(cases),'pendingCount':pending,
-            'ratedCount':rated,'passedCount':passed,'passRate':passed/rated if rated else None,
-            'interval':wilson(passed,rated),'hasVariation':len(outcomes)>1 if rated>1 else None,
-            'sufficient':rated>=5})
+    scenarios = [{"scenarioId": scenario, **sample_summary(cases)} for scenario, cases in sorted(groups.items())]
     counts=Counter(reason_group(c) for c in report.get('cases',[]) if c.get('status')!='PASSED')
     incomplete=report.get('status')!='COMPLETED' or report.get('incomplete') or any(c.get('status') not in {'PASSED','FAILED'} for c in report.get('cases',[]))
     failures=sum(counts.values())
@@ -129,7 +132,8 @@ def report_analysis(report):
     plan = retry_plan(report)
     return {'version':'evaluation-analysis-v1','conclusion':conclusion,'failureGroups':dict(counts),
             'retry': {k: v for k, v in plan.items() if k != 'samples'},
-            'pendingCount':pending_count,
+            'pendingCount':pending_count, 'executionErrorCount':sum(s["executionErrorCount"] for s in scenarios),
+            'ratedCount':sum(s["ratedCount"] for s in scenarios),
             'attributions':[attribute_case(c) for c in report.get('cases', []) if c.get('status') != 'PASSED'],
             'failedCases':failures,'scenarios':scenarios,'sampleCount':sum(len(c) for c in groups.values()),
             'releaseDecision':False,'limitation':'描述当前测试样本；重复运行不等于独立业务样本，少量样本不能证明稳定或线上效果'}

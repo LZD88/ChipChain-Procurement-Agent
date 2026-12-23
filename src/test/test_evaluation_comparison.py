@@ -121,13 +121,18 @@ def test_duplicate_case_identity_is_rejected_instead_of_overwritten():
         compare_runs(repeated_report((1, "PASSED", 1)), candidate)
 
 
-def test_nonpassing_and_incomplete_samples_remain_in_pass_rate_denominator():
+def test_timeout_and_cancellation_block_release_without_diluting_answer_pass_rate():
     baseline = repeated_report((1, "PASSED", None), (2, "PASSED", None), (3, "PASSED", None))
     candidate = repeated_report((1, "PASSED", None), (2, "TIMED_OUT", None), (3, "CANCELLED", None))
     comparison = compare_runs(baseline, candidate)
     after = comparison["scenarioSummaries"][0]["after"]
     assert after["sampleCount"] == 3
     assert after["passedCount"] == 1
-    assert after["passRate"] == pytest.approx(1 / 3)
-    assert after["recommendationCounts"] == [{"partId": None, "count": 3}]
-    assert len(evaluate_regression_gates(comparison, {})["failures"]) == 2
+    assert after["ratedCount"] == 1
+    assert after["executionErrorCount"] == 2
+    assert after["passRate"] == 1
+    assert after["recommendationCounts"] == [{"partId": None, "count": 1}]
+    gate = evaluate_regression_gates(comparison, {})
+    assert gate["passed"] is False
+    assert len(gate["failures"]) == 2
+    assert {failure["repetition"] for failure in gate["failures"]} == {2, 3}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from agent.evaluation.analysis import execution_error
 
 HARD_CONSTRAINTS = {"candidate_eligible", "rejection_reason_contains", "business_contract"}
 
@@ -12,8 +13,8 @@ def _rate(name, cases, assertion_types, mode):
     applicable = []
     excluded = Counter()
     for case in cases:
-        if case.get("status") in {"TIMED_OUT", "SETUP_ERROR", "DEPENDENCY_ERROR", "CANCELLED"}:
-            excluded[case["status"].lower()] += 1
+        if execution_error(case):
+            excluded[(case.get("result") or {}).get("reason") or case.get("status", "UNKNOWN").lower()] += 1
             continue
         matches = [item for item in case.get("assertions", []) if item.get("type") in assertion_types]
         if not matches:
@@ -41,6 +42,10 @@ def report_metrics(report):
     cases = report.get("cases", [])
     mode = report.get("executionMode") or (report.get("manifest") or {}).get("executionMode")
     replacements = {}
+    if any(execution_error(c) and c.get("status") in {"PASSED", "FAILED"} for c in cases):
+        # Rebuild display-only rates for legacy reports without touching their evidence or prices.
+        corrected = calculate_metrics({"cases": cases, "executionMode": mode})
+        replacements.update((m["name"], m) for m in corrected["metrics"] if m["unit"] == "ratio")
     if any(a.get("type") == "business_contract" and a.get("status") == "NOT_EVALUATED"
            for case in cases for a in case.get("assertions", [])):
         name = "hard_constraint_pass_rate"
@@ -94,7 +99,7 @@ def calculate_metrics(report, *, input_cost_per_1k=None, output_cost_per_1k=None
         _rate("approval_boundary_compliance", cases,
               {"approval_required"}, mode),
     ]
-    completed = [case for case in cases if case.get("status") in {"PASSED", "FAILED"}]
+    completed = [case for case in cases if not execution_error(case)]
     metrics.append({
         "name": "scenario_completion_rate", "numerator": len(completed),
         "denominator": len(cases), "excluded": 0, "exclusionReasons": {}, "unit": "ratio",

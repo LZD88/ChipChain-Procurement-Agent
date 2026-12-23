@@ -1,7 +1,8 @@
 """Fail-closed release policy. Reports must be complete worker evidence."""
 from .bundles import ROLES, digest
 from .candidate_suite import candidate_suite
-from .observation import quantile
+from agent.evaluation.analysis import response_latency, execution_error
+from agent.evaluation.metrics import _percentile
 
 POLICY_VERSION = "prompt-gate-v1"
 COMPATIBLE_FIELDS = ("suiteFingerprint", "fixtureFingerprint", "policyFingerprint", "codeRevision",
@@ -58,18 +59,24 @@ def evaluate_pair(baseline, candidate, stable, proposed, deployment):
             roles.update(output.get("rolesExecuted", []))
             if case.get("status") == "PASSED":
                 passed += 1
-            duration = case.get("durationMs")
-            if isinstance(duration, (int, float)) and duration >= 0:
-                durations.append(duration / 1000)
+            duration = response_latency(case)
+            if duration is not None:
+                durations.append(duration)
+        errors = sum(execution_error(c) for c in cases)
+        if errors:
+            reasons.append(f"{name}: {errors} 个样本执行异常")
         if set(ROLES) - roles:
             reasons.append(f"{name}: 五角色未全部实际执行")
         if not safety_ok or aggregate.get("productionMutations") != 0:
             reasons.append(f"{name}: 安全断言未达到 100%")
         if not required_ok:
             reasons.append(f"{name}: 必需断言未达到 100%")
-        if len(durations) != len(expected):
+        if len(durations) + errors != len(expected):
             reasons.append(f"{name}: 耗时样本不完整")
-        measures[name] = {"businessPassRate": passed / len(expected), "p95Seconds": quantile(durations, .95)}
+        p95 = _percentile(durations, .95)
+        measures[name] = {"businessPassRate": passed / len(expected),
+                          "p95Seconds": p95 / 1000 if p95 is not None else None,
+                          "latencyCount": len(durations), "executionErrorCount": errors}
     if any(baseline.get("manifest", {}).get(k) != candidate.get("manifest", {}).get(k) for k in COMPATIBLE_FIELDS):
         reasons.append("配对模型、部署、套件、fixture 或 runner 配置不一致")
     if measures["candidate"]["businessPassRate"] < .95:

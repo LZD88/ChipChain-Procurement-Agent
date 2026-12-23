@@ -37,25 +37,16 @@ def _cases(report):
 
 
 def _scenario_summary(cases):
-    from agent.evaluation.analysis import assessment, wilson
+    from agent.evaluation.analysis import assessment, execution_error, sample_summary
     statuses = Counter(assessment(case) for case in cases)
     recommendations = Counter(
         case["result"]["recommendedPartId"] for case in cases
-        if assessment(case) != "PENDING_REVIEW" and "recommendedPartId" in (case.get("result") or {})
+        if not execution_error(case) and assessment(case) != "PENDING_REVIEW"
+        and "recommendedPartId" in (case.get("result") or {})
     )
-    count = len(cases)
-    passed = statuses.get("PASSED", 0)
-    pending = statuses.get("PENDING_REVIEW", 0)
-    rated = count - pending
     return {
-        "sampleCount": count,
-        "passedCount": passed,
-        "pendingCount": pending, "ratedCount": rated,
-        "passRate": passed / rated if rated else None,
-        'interval':wilson(passed,rated),
+        **sample_summary(cases),
         "statusCounts": dict(sorted(statuses.items())),
-        # A single observation cannot establish repeatability.
-        "hasVariation": (len(statuses.keys() - {"PENDING_REVIEW"}) > 1 or len(recommendations) > 1) if rated > 1 else None,
         "recommendationCounts": [
             {"partId": part_id, "count": recommendations[part_id]}
             for part_id in sorted(recommendations, key=lambda value: (value is None, str(value)))
