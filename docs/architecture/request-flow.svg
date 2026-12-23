@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="944" viewBox="0 0 1120 944" role="img" aria-labelledby="title desc" lang="zh-CN">
+  <title id="title">ChipChain 采购助手的请求分流与执行架构</title>
+  <desc id="desc">Vue 工作台经 FastAPI 和输入护栏处理请求。系统按需选择固定回复、轻量问答、标准比价或完整流程。主 Agent 调用采购编排、分析或订单子 Agent，订单写入前需要人工审批。</desc>
+  <defs>
+    <linearGradient id="navy" x1="0%" x2="100%" y1="0%" y2="0%">
+      <stop stop-color="#122F55"/><stop offset="1" stop-color="#184C73"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="9" markerHeight="9" refX="7" refY="4.5" orient="auto" markerUnits="userSpaceOnUse">
+      <path fill="#567594" d="M0 0L8 4.5 0 9Z"/>
+    </marker>
+    <style>
+      text{font-family:"Microsoft YaHei","PingFang SC","Noto Sans CJK SC","Noto Sans SC",sans-serif;fill:#142F4C}
+      .title{font-size:23px;font-weight:700}
+      .body{font-size:19px;fill:#435C75}
+      .small{font-size:18px;fill:#435C75}
+      .line{fill:none;stroke:#567594;stroke-width:2.4;stroke-linejoin:round;stroke-linecap:round}
+    </style>
+  </defs>
+    <rect x="1" y="1" width="1118" height="942" rx="22" fill="#F5F8FC" stroke="#D8E3EE" stroke-width="1.5"/>
+  <g id="request">
+    <rect x="32" y="32" width="320" height="102" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="50.0" y="57.0" width="52" height="52" rx="13" fill="#E6F0FF" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(61.5 68.5) scale(1.20833)" stroke="#1B5ABC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><rect x="2" y="3" width="20" height="14" rx="2.5"/><path d="M8 21h8m-4-4v4M5.5 7h13"/></g>
+    <text x="116" y="76" class="title">Vue 3 工作台</text>
+    <text x="116" y="107" class="small">采购人员发起对话</text>
+    <rect x="400" y="32" width="320" height="102" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="418.0" y="57.0" width="52" height="52" rx="13" fill="#E6F0FF" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(429.5 68.5) scale(1.20833)" stroke="#1B5ABC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><rect x="2" y="3" width="20" height="7" rx="2"/><rect x="2" y="14" width="20" height="7" rx="2"/><path d="M6 6.5h.5M6 17.5h.5M11 6.5h7M11 17.5h7"/></g>
+    <text x="484" y="76" class="title">FastAPI 接口</text>
+    <text x="484" y="107" class="small">身份校验 · SSE 流式响应</text>
+    <rect x="768" y="32" width="320" height="102" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="786.0" y="57.0" width="52" height="52" rx="13" fill="#E6F0FF" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(797.5 68.5) scale(1.20833)" stroke="#1B5ABC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M12 2l8 3v6c0 6-4 9-8 11-4-2-8-5-8-11V5zM8.5 11.5l2.5 2.6 4.8-5"/></g>
+    <text x="852" y="76" class="title">NeMo 输入护栏</text>
+    <text x="852" y="107" class="small">检查输入，拦截风险请求</text>
+    <path class="line" d="M361 83H391" marker-end="url(#arrow)"/>
+    <path class="line" d="M729 83H759" marker-end="url(#arrow)"/>
+    <path class="line" d="M928 135V171" marker-end="url(#arrow)"/>
+  </g>
+  <g id="routing">
+    <rect x="32" y="176" width="1056" height="82" rx="16" fill="url(#navy)" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(59.0 200.0) scale(1.41667)" stroke="#8BDEFF" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M12 6v5M4 16v-5h16v5m-8-5v5"/><rect x="9.5" y="1" width="5" height="5" rx="1"/><rect x="1.5" y="16" width="5" height="5" rx="1"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><rect x="17.5" y="16" width="5" height="5" rx="1"/></g>
+    <text x="111" y="225" class="title" style="fill:#FFFFFF">请求分流</text>
+    <path d="M237 196L237 238" stroke="#477196" stroke-width="1.5"/>
+    <text x="267" y="224" class="body" style="fill:#F1F8FF">优先匹配本地规则，难以判断时由 deepseek-flash 分类，分类失败时进入完整流程。</text>
+    <path class="line" d="M155 259V297" marker-end="url(#arrow)"/>
+    <path class="line" d="M425 259V297" marker-end="url(#arrow)"/>
+    <path class="line" d="M695 259V297" marker-end="url(#arrow)"/>
+    <path class="line" d="M965 259V297" marker-end="url(#arrow)"/>
+  </g>
+  <g id="route-reply">
+    <rect x="32" y="302" width="246" height="163" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="51.0" y="322.0" width="44" height="44" rx="13" fill="#DDF7F3" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(60.0 331.0) scale(1.08333)" stroke="#007D74" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M21 12a9 9 0 0 1-9 9 10 10 0 0 1-4.2-1L3 21l1.2-4.6A9 9 0 1 1 21 12Z"/><path d="M8 12h.2m3.7 0h.2m3.7 0h.2" stroke-width="2.7"/></g>
+    <text x="108" y="352" class="title" style="fill:#007D74">固定回复</text>
+    <path d="M52 381L258 381" stroke="#E0E8F1" stroke-width="1.5"/>
+    <text x="52" y="413" class="body">问候等预设场景</text>
+    <text x="52" y="442" class="body">直接返回固定内容</text>
+  </g>
+  <g id="route-query">
+    <rect x="302" y="302" width="246" height="163" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="321.0" y="322.0" width="44" height="44" rx="13" fill="#E6F0FF" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(330.0 331.0) scale(1.08333)" stroke="#1B5ABC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6M7 10h6M7 7h4"/></g>
+    <text x="378" y="352" class="title" style="fill:#1B5ABC">轻量 Agent</text>
+    <path d="M322 381L528 381" stroke="#E0E8F1" stroke-width="1.5"/>
+    <text x="322" y="413" class="body">简单问答与库存查询</text>
+    <text x="322" y="442" class="body">仅开放白名单只读工具</text>
+  </g>
+  <g id="route-chart">
+    <rect x="572" y="302" width="246" height="163" rx="16" fill="#FFFFFF" stroke="#CBD9E7" stroke-width="1.5"/>
+    <rect x="591.0" y="322.0" width="44" height="44" rx="13" fill="#FFF1DC" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(600.0 331.0) scale(1.08333)" stroke="#B64C09" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M3 3v18h18M8 16v-5m5 5V6m5 10V9"/></g>
+    <text x="648" y="352" class="title" style="fill:#B64C09">标准比价</text>
+    <path d="M592 381L798 381" stroke="#E0E8F1" stroke-width="1.5"/>
+    <text x="592" y="413" class="body">按采购规则比较供应商</text>
+    <text x="592" y="442" class="body">返回推荐及决策编号</text>
+  </g>
+  <g id="route-agent">
+    <rect x="842" y="302" width="246" height="163" rx="16" fill="#FFFFFF" stroke="#BDAEE9" stroke-width="1.5"/>
+    <rect x="861.0" y="322.0" width="44" height="44" rx="13" fill="#F0EBFF" stroke="none" stroke-width="1.5"/>
+    <g transform="translate(870.0 331.0) scale(1.08333)" stroke="#6541BC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9.5 9.5h5v5h-5z"/></g>
+    <text x="918" y="352" class="title" style="fill:#6541BC">完整流程</text>
+    <path d="M862 381L1068 381" stroke="#E0E8F1" stroke-width="1.5"/>
+    <text x="862" y="413" class="body">复杂分析与订单操作</text>
+    <text x="862" y="442" class="body">由主 Agent 协调执行</text>
+  </g>
+  <g id="orchestration">
+    <path class="line" d="M965 466V502" marker-end="url(#arrow)"/>
+    <rect x="32" y="507" width="1056" height="246" rx="16" fill="#F1F0FC" stroke="#C5B9EB" stroke-width="1.5"/>
+    <g transform="translate(53.5 530.5) scale(1.20833)" stroke="#6541BC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><rect x="5" y="5" width="14" height="14" rx="3"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9.5 9.5h5v5h-5z"/></g>
+    <text x="95" y="553" class="title" style="fill:#4F319E">DeepAgents 主 Agent</text>
+    <path d="M376 532L376 555" stroke="#C8BCE5" stroke-width="1.5"/>
+    <text x="399" y="552" class="body" style="fill:#524875">按任务委派子 Agent，汇总结果并通过工作台返回。</text>
+    <rect x="54" y="577" width="328" height="98" rx="12" fill="#FFFFFF" stroke="#DAD4F1" stroke-width="1.5"/>
+    <text x="218" y="615" class="title" text-anchor="middle">采购编排</text>
+    <text x="218" y="648" class="body" text-anchor="middle">匹配物料、核验库存与交期</text>
+    <rect x="396" y="577" width="328" height="98" rx="12" fill="#FFFFFF" stroke="#DAD4F1" stroke-width="1.5"/>
+    <text x="560" y="615" class="title" text-anchor="middle">采购分析</text>
+    <text x="560" y="648" class="body" text-anchor="middle">供应商比价、市场检索与制图</text>
+    <rect x="738" y="577" width="328" height="98" rx="12" fill="#FFFFFF" stroke="#DAD4F1" stroke-width="1.5"/>
+    <text x="902" y="615" class="title" text-anchor="middle">订单处理</text>
+    <text x="902" y="648" class="body" text-anchor="middle">补全订单信息、创建或修改订单</text>
+    <g transform="translate(56.5 701.5) scale(1.04167)" stroke="#6541BC" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M7 10V7a5 5 0 1 1 10 0v3M12 14v3"/><rect x="4" y="10" width="16" height="11" rx="2"/></g>
+    <text x="95" y="721" class="body" style="fill:#52349D">人工审批</text>
+    <path d="M196 702L196 724" stroke="#C8BCE5" stroke-width="1.5"/>
+    <text x="218" y="721" class="body" style="fill:#453B70">写入订单前暂停，审批通过后恢复执行，拒绝则不写入。</text>
+  </g>
+  <g id="services">
+    <text x="34" y="804" class="title">数据与执行服务</text>
+    <path d="M225 797L1087 797" stroke="#D5E1ED" stroke-width="1.5"/>
+    <rect x="32" y="827" width="336" height="89" rx="14" fill="#FFFFFF" stroke="#D0DDEB" stroke-width="1.5"/>
+    <g transform="translate(53.0 856.0) scale(1.25000)" stroke="#24486C" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><ellipse cx="12" cy="5" rx="8.5" ry="3.2"/><path d="M3.5 5v14c0 4.2 17 4.2 17 0V5m-17 7c0 4.2 17 4.2 17 0"/></g>
+    <text x="97" y="864" class="title">MySQL</text>
+    <text x="97" y="894" class="small">会话、检查点与决策证据</text>
+    <rect x="392" y="827" width="336" height="89" rx="14" fill="#FFFFFF" stroke="#D0DDEB" stroke-width="1.5"/>
+    <g transform="translate(413.0 856.0) scale(1.25000)" stroke="#24486C" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M9 3h6v6H9zM2 16h6v6H2zm14 0h6v6h-6zM12 9v3m-7 4v-4h14v4"/></g>
+    <text x="457" y="864" class="title">ERP MCP Server</text>
+    <text x="457" y="894" class="small">通过 REST API 读写采购数据</text>
+    <rect x="752" y="827" width="336" height="89" rx="14" fill="#FFFFFF" stroke="#D0DDEB" stroke-width="1.5"/>
+    <g transform="translate(773.0 856.0) scale(1.25000)" stroke="#24486C" stroke-linecap="round" stroke-linejoin="round" fill="none" stroke-width="1.8"><path d="M12 2 3 7v10l9 5 9-5V7L12 2ZM3 7l9 5 9-5m-9 5v10M7.5 4.5l9 5"/></g>
+    <text x="817" y="864" class="title">OpenSandbox</text>
+    <text x="817" y="894" class="small">隔离执行代码和处理文件</text>
+  </g>
+</svg>

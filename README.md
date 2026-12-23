@@ -24,27 +24,9 @@
 
 ## 系统架构
 
-```mermaid
-flowchart LR
-    U[采购人员] --> V[Vue 工作台]
-    V --> API[FastAPI / SSE]
-    API --> F{输入护栏与能力分流}
-    F --> L[轻量问答 / 只读 Agent]
-    L --> MCP
-    L --> DB
-    F --> G[DeepAgents 主 Agent]
-    G --> P[采购闭环编排 Agent]
-    G --> A[采购分析 Agent]
-    G --> O[订单 Agent]
-    G --> C[图表 Agent]
-    G --> R[研究 Agent]
-    G --> H{人工审批}
-    P --> H
-    P & A & O --> MCP[ERP MCP Server]
-    MCP --> ERP[Chip Supply REST API]
-    G --> S[OpenSandbox]
-    G --> DB[(MySQL Checkpoints & Auth)]
-```
+[![芯片采购助手系统架构图，展示固定回复、轻量问答、标准比价和完整采购流程四条路径](docs/architecture/request-flow.png)](docs/architecture/request-flow.png)
+
+[查看高清大图](docs/architecture/request-flow.png) · [可编辑 SVG 源图](docs/architecture/request-flow.svg) · [请求分流说明](docs/request-routing.md)
 
 ## 技术栈
 
