@@ -67,6 +67,18 @@ async def test_seven_days_uses_weighted_history_even_after_eviction(prompt_db, m
     assert data["previous"] == 1 and data["current"] == 2
 
 
+def test_route_mix_shift_explains_increase_without_reporting_component_regression():
+    def sample(heavy):
+        return [dict(route="lightweight", duration=1, stages=[])] * (200-heavy) + [
+            dict(route="sandbox", duration=10, stages=[])] * heavy
+    result = compare_windows(sample(20), sample(10))
+    assert (result["previous"], result["current"]) == (1, 10)
+    assert result["candidates"] == []
+    change, = result["routeShifts"]
+    assert (change["route"], change["previousShare"], change["share"]) == ("sandbox", .05, .1)
+    assert change["previous"] == change["current"] == 10
+
+
 @pytest.mark.asyncio
 async def test_evicted_recent_window_falls_back_to_minutes_but_never_rounds_to_zero(prompt_db, monkeypatch):
     from agent.diagnostics import DiagnosticStore, RequestDiagnostic

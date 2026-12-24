@@ -36,6 +36,27 @@ def _groups(rows):
     return groups
 
 
+def _route_changes(result, groups, *, historical=False):
+    """Describe the traffic mix separately from changes in within-route latency."""
+    if result["state"] != "slower":
+        return
+    current, previous = groups
+    total, prior_total = result["counts"]
+    shifts = []
+    for route, rows in current.items():
+        count, elapsed = _distribution(rows)
+        prior, before = _distribution(previous.get(route, []))
+        if historical and min(count, prior) >= 5 and elapsed > before:
+            result["candidates"].append(dict(kind="route", name=route, current=elapsed,
+                                             previous=before, count=count, previousCount=prior))
+        share, old_share = count / total, prior / prior_total
+        if count >= 5 and share > old_share and elapsed > result["previous"]:
+            shifts.append(dict(route=route, share=share, previousShare=old_share,
+                               current=elapsed, previous=before if prior >= 5 else None,
+                               count=count, previousCount=prior))
+    result["routeShifts"] = sorted(shifts, key=lambda item: item["previousShare"] - item["share"])
+
+
 def compare_windows(current, previous):
     result = {"counts": [len(current), len(previous)], "candidates": [], "state": "insufficient"}
     if max(result["counts"]) > MAX_REQUESTS:
@@ -48,6 +69,9 @@ def compare_windows(current, previous):
         return result
     result["state"] = "slower"
     groups, baseline = _groups(current), _groups(previous)
+    _route_changes(result, [{name: [(value, 1) for value in values]
+                              for (kind, name), values in period.items() if kind == "route"}
+                             for period in (groups, baseline)])
     for key, values in groups.items():
         earlier = baseline.get(key, [])
         if min(len(values), len(earlier)) < 5:
@@ -96,6 +120,7 @@ async def historical(storage, actor, start, end, all_users):
         for row in await cur.fetchall():
             groups[0 if row["recent"] else 1][row["route"]].append((row["latency_ms"]/1000, int(row["n"])))
     result = _summary(*([item for values in period.values() for item in values] for period in groups))
+    _route_changes(result, groups, historical=True)
     result.update(aggregation="minute", start=left.isoformat()+"Z", end=right.isoformat()+"Z")
     return result
 
