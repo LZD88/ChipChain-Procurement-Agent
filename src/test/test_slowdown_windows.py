@@ -46,6 +46,14 @@ async def test_seven_days_uses_weighted_history_even_after_eviction(prompt_db, m
     monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
     end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
     start = end - timedelta(days=7)
+
+    # Keep both seven-day checks at the same instant even if the writes cross a minute.
+    class FixedClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return end.astimezone(tz) if tz is not None else end.astimezone().replace(tzinfo=None)
+
+    monkeypatch.setattr(diagnostics, "datetime", FixedClock)
     store = DiagnosticStore(prompt_db, max_records=1)
     async def record(owner, stamp, seconds):
         d = RequestDiagnostic()
