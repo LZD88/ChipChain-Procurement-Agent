@@ -1,10 +1,8 @@
-"""Owner-scoped daily advisory budgets, calculated from recorded usage only."""
+"""Owner-scoped daily advisory budgets, independent of diagnostic detail retention."""
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
-import json
 from typing import Literal
 
-import aiomysql
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 BEIJING = timezone(timedelta(hours=8))
@@ -84,34 +82,17 @@ async def daily_budgets(storage, actor, *, now=None):
         rules = list(await cur.fetchall())
     if not rules:
         return result
-    groups = {}
+    async with storage.cursor() as cur:
+        await cur.execute("""SELECT dimension,target,unit,amount,incomplete
+                             FROM agent_daily_usage WHERE owner_user_id=%s AND usage_day=%s""",
+                          (actor, start.date()))
+        totals = {(r["dimension"], r["target"], r["unit"]): r for r in await cur.fetchall()}
     for row in rules:
-        row.update(used=Decimal(0), incomplete=False)
-        groups.setdefault((row["dimension"],row["target"]),[]).append(row)
-
-    async with storage.pool.acquire() as conn:
-        async with conn.cursor(aiomysql.SSDictCursor) as cur:
-            await cur.execute("""SELECT summary_json->>'$.taskType' AS task,
-                                  JSON_EXTRACT(summary_json,'$.usage') AS usage_json
-                                  FROM agent_request_diagnostics
-                                  WHERE owner_user_id=%s AND created_at >= %s AND created_at <= %s""",
-                              (actor, start.astimezone(timezone.utc).replace(tzinfo=None),
-                               instant.astimezone(timezone.utc).replace(tzinfo=None)))
-            async for item in cur:
-                usage = item["usage_json"]
-                if isinstance(usage,(bytes,str)):
-                    usage = json.loads(usage)
-                usage = usage or {}
-                _accumulate(groups, ("user",""), usage)
-                _accumulate(groups, ("task",item["task"] or "unknown"), usage)
-                by_model = usage.get("byModel") or []
-                for model in by_model:
-                    _accumulate(groups, ("model",model.get("model")), model, model=True)
-                if not by_model and usage.get("usageState") != "not-applicable":
-                    for (kind,_), bucket in groups.items():
-                        if kind == "model":
-                            for row in bucket:
-                                row["incomplete"] = True
+        key = row["dimension"], row["target"], row["unit"]
+        total = totals.get(key, {})
+        row["used"] = total.get("amount", Decimal(0))
+        row["incomplete"] = bool(total.get("incomplete")) or (
+            row["dimension"] == "model" and ("model", "", row["unit"]) in totals)
     for row in rules:
         used, limit = row["used"], row.pop("daily_limit")
         state = ("exceeded" if used >= limit else "warning" if used >= limit * Decimal(".8")
@@ -119,3 +100,44 @@ async def daily_budgets(storage, actor, *, now=None):
         row.update(limit=float(limit),used=float(used),state=state)
     result["rules"] = rules
     return result
+
+
+TOTALS_DDL = """CREATE TABLE IF NOT EXISTS agent_daily_usage (
+    owner_user_id VARCHAR(32) NOT NULL, usage_day DATE NOT NULL,
+    dimension VARCHAR(12) NOT NULL, target VARCHAR(150) NOT NULL, unit VARCHAR(12) NOT NULL,
+    amount DECIMAL(36,16) NOT NULL, incomplete BOOLEAN NOT NULL,
+    PRIMARY KEY(owner_user_id,usage_day,dimension,target,unit), INDEX (usage_day)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"""
+
+
+async def add_daily_usage(cur, entries):
+    """Count recorded calls even before a budget exists. Caller deduplicates request IDs."""
+    totals = {}
+    for item in entries:
+        usage = item.get("usage") or {}
+        if usage.get("usageState") == "not-applicable":
+            continue
+        day = (item["created_at"] + timedelta(hours=8)).date()
+        groups = totals.setdefault((item["owner"], day), {})
+
+        def add(kind, target, data):
+            key = kind, target
+            if key not in groups:
+                groups[key] = [dict(unit=u, used=Decimal(0), incomplete=False)
+                               for u in ("tokens", "USD", "CNY")]
+            _accumulate(groups, key, data, model=kind == "model")
+
+        add("user", "", usage)
+        add("task", item.get("taskType") or "unknown", usage)
+        # Empty model is reserved for legacy calls whose provider is unknown.
+        for model in usage.get("byModel") or [{}]:
+            add("model", model.get("model") or "", model)
+    values = [(actor, day, kind, target, row["unit"], row["used"], row["incomplete"])
+              for (actor, day), groups in totals.items() for (kind, target), rows in groups.items()
+              for row in rows]
+    if values:
+        await cur.executemany("""INSERT INTO agent_daily_usage
+            (owner_user_id,usage_day,dimension,target,unit,amount,incomplete)
+            VALUES (%s,%s,%s,%s,%s,%s,%s)
+            ON DUPLICATE KEY UPDATE amount=amount+VALUES(amount),
+                                    incomplete=incomplete OR VALUES(incomplete)""", values)

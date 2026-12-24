@@ -515,6 +515,8 @@ class MySQLStorage:
                     await _ensure_application_tables(cur)
                     await self._upgrade_application_schema(cur)
                     await self._apply_bootstrap_capabilities(cur)
+                from agent.diagnostic_rollups import backfill
+                await backfill(self)
                 self._checkpointer = saver
             except BaseException:
                 await self.close()

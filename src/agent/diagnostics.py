@@ -12,6 +12,7 @@ from uuid import uuid4
 from langchain_core.callbacks import BaseCallbackHandler
 from prometheus_client import Counter, Histogram
 from agent.prompt_releases.usage import UsageRecorder
+from agent import diagnostic_rollups
 
 CURRENT_DIAGNOSTIC = ContextVar("request_diagnostic", default=None)
 BUCKETS = (.01,.05,.1,.25,.5,1,2,5,10,20,30,60,120,300,600)
@@ -33,7 +34,7 @@ COST_COVERAGE = Counter("agent_model_cost_coverage_v2_total", "Requests by cost 
 DIAGNOSTIC_WRITES = Counter("agent_diagnostic_writes_total", "Diagnostic exporter outcomes", ("outcome",))
 from agent.usage_budgets import DDL as BUDGET_DDL
 
-DDL = {"agent_usage_budgets": BUDGET_DDL, "agent_request_diagnostics": """CREATE TABLE IF NOT EXISTS agent_request_diagnostics (
+DDL = {**diagnostic_rollups.DDL, "agent_usage_budgets": BUDGET_DDL, "agent_request_diagnostics": """CREATE TABLE IF NOT EXISTS agent_request_diagnostics (
  request_id CHAR(36) PRIMARY KEY, owner_user_id VARCHAR(32) NOT NULL,
  thread_id VARCHAR(150) NULL, route VARCHAR(24) NOT NULL, outcome VARCHAR(24) NOT NULL,
  duration_seconds DOUBLE NOT NULL, summary_json JSON NOT NULL,
@@ -157,6 +158,7 @@ class DiagnosticStore:
     def __init__(self, storage, *, capacity=256, retention_days=7, max_records=100000):
         self.storage = storage
         self.queue = asyncio.Queue(maxsize=capacity)
+        self._prune_due = 0
         self.retention_days, self.max_records = retention_days, max_records
         self.task = None
 
@@ -174,15 +176,18 @@ class DiagnosticStore:
     async def persist(self, summary=None):
         async with self.storage.cursor(transaction=True) as cur:
             # Transaction-scoped mutex survives until commit and cannot leak on cancellation.
-            await cur.execute("INSERT IGNORE INTO agent_diagnostic_maintenance(id) VALUES(1)")
-            await cur.execute("SELECT id FROM agent_diagnostic_maintenance WHERE id=1 FOR UPDATE")
-            await cur.fetchone()
+            await diagnostic_rollups.lock_counters(cur)
             if summary:
                 completed_at = summary.get("completedAt")
                 completed_at = (datetime.fromisoformat(completed_at).astimezone(timezone.utc).replace(tzinfo=None)
                                 if completed_at else None)
                 await cur.execute("INSERT IGNORE INTO agent_request_diagnostics(request_id,owner_user_id,thread_id,route,outcome,duration_seconds,summary_json,created_at) VALUES(%s,%s,%s,%s,%s,%s,%s,COALESCE(%s,UTC_TIMESTAMP(6)))",
                     (summary["requestId"],summary["owner"],summary.get("threadId"),summary["route"],summary["outcome"],summary["durationSeconds"],json.dumps(summary,ensure_ascii=False),completed_at))
+                if cur.rowcount:
+                    await diagnostic_rollups.record(cur, summary, completed_at)
+            if not summary or self._prune_due <= time.monotonic():
+                await diagnostic_rollups.prune(cur)
+                self._prune_due = time.monotonic() + 60
             while True:
                 await cur.execute("DELETE FROM agent_request_diagnostics WHERE created_at<UTC_TIMESTAMP(6)-INTERVAL %s DAY LIMIT 1000", (self.retention_days,))
                 DIAGNOSTIC_WRITES.labels("expired").inc(cur.rowcount)

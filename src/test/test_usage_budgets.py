@@ -1,3 +1,5 @@
+import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 import httpx
 import pytest
@@ -72,3 +74,31 @@ async def test_fully_priced_currencies_are_separate_and_model_token_totals_are_s
     rows = (await daily_budgets(prompt_db,"alice",now=now))["rules"]
     assert {r["unit"]:r["used"] for r in rows} == {"USD":.02, "CNY":.04, "tokens":120}
     assert all(not r["incomplete"] for r in rows)
+
+
+@pytest.mark.asyncio
+async def test_day_survives_eviction_retry_and_upgrade_before_rule_creation(prompt_db):
+    from agent.diagnostic_rollups import backfill
+
+    store = DiagnosticStore(prompt_db, max_records=1)
+    now = datetime.now(timezone.utc)
+    def request(owner):
+        diag = RequestDiagnostic()
+        diag.owner, diag.task_type, diag.outcome = owner, "order", "success"
+        diag.usage = UsageRecorder(prices={})
+        finish(diag.usage, "one")
+        return {**diag.finish(), "completedAt": now.isoformat()}
+
+    first = request("alice")
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""INSERT INTO agent_request_diagnostics
+            (request_id,owner_user_id,route,outcome,duration_seconds,summary_json,created_at)
+            VALUES(%s,'alice','lightweight','success',1,%s,%s)""",
+            (first["requestId"], json.dumps(first), now.replace(tzinfo=None)))
+    await asyncio.gather(backfill(prompt_db), backfill(prompt_db))
+    await store.persist(request("alice"))
+    await store.persist(request("bob"))
+    await store.persist(first)
+    await set_budget(prompt_db, "alice", BudgetRule(dimension="user", unit="tokens", limit=200))
+    rule, = (await daily_budgets(prompt_db, "alice", now=now))["rules"]
+    assert (rule["used"], rule["state"]) == (240, "exceeded")
