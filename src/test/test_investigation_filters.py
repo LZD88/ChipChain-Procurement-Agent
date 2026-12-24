@@ -68,3 +68,23 @@ async def test_alert_window_and_first_answer_sort_preserve_population(prompt_db,
         assert missed.json()["firstAnswerMissed"] is True
         assert [item["requestId"] for item in missed.json()["items"]] == [ids[3]]
         assert (await client.get(url, params={**query, "all_users": "true"})).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_end_only_anchors_history_to_selected_time(prompt_db, monkeypatch):
+    from api_view.api import diagnostics
+    monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
+    app = FastAPI()
+    app.include_router(diagnostics.router)
+    app.dependency_overrides[require_user] = lambda: "alice"
+    end = datetime.now(timezone.utc) - timedelta(hours=2)
+    store = DiagnosticStore(prompt_db)
+    for minutes in (61, 30, -1):
+        d = RequestDiagnostic()
+        d.owner, d.route, d.outcome = "alice", "sandbox", "success"
+        await store.persist(dict(d.finish(), completedAt=(end-timedelta(minutes=minutes)).isoformat()))
+        if minutes == 30:
+            expected = d.request_id
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        res = await client.get("/diagnostics/requests", params={"end": end.isoformat(), "minutes": 60})
+        assert [r["requestId"] for r in res.json()["items"]] == [expected]

@@ -56,6 +56,11 @@ async def requests(response: Response, actor: str = Depends(require_user), all_u
     normalize=lambda value:value.astimezone(timezone.utc).replace(tzinfo=None) if value.tzinfo else value
     if completion_window and not (start and end):
         raise HTTPException(422, '请指定完整的告警时间窗')
+    if end is not None and start is None:
+        try:
+            start = normalize(end) - timedelta(minutes=minutes)
+        except OverflowError as exc:
+            raise HTTPException(422, "结束时间超出可查询范围") from exc
     if start and end and normalize(start)>=normalize(end):raise HTTPException(422,'开始时间必须早于结束时间')
     if start and end and (normalize(end)-normalize(start)).total_seconds()>604800:raise HTTPException(422,'最多查询 7 天范围')
     if not start:conditions.append('created_at>=UTC_TIMESTAMP(6)-INTERVAL %s MINUTE');parameters.append(minutes)
