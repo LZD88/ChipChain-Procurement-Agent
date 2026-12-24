@@ -115,7 +115,7 @@ def _segments(runs, by_run):
             "runId": run["run_id"], "suiteId": run["suite_id"], "suiteTitle": run["title"],
             "suiteVersion": run["suite_version"], "executionMode": run["execution_mode"],
             "createdAt": beginning.isoformat(), "sampleCount": sample_count,
-            **{key: summary[key] for key in ("passedCount", "pendingCount", "ratedCount", "executionErrorCount")},
+            **{key: summary[key] for key in ("passedCount", "pendingCount", "ratedCount", "executionErrorCount", "interval", "sufficient")},
             "p95Ms": p95 if latency_basis else None, "cost": cost,
             "latencyConnects": latency_basis is not None and latency_basis == previous_latency_basis,
             "costConnects": cost_basis is not None and cost_basis == previous_cost_basis,

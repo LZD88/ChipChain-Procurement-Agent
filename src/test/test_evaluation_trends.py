@@ -56,6 +56,9 @@ async def test_frozen_trend_filters_samples_and_splits_fixture_and_cost(prompt_d
     assert [point["runId"] for point in compatible["points"]] == run_ids[:3]
     assert [point["passedCount"] for point in compatible["points"]] == [0, 0, 1]
     assert [point["p95Ms"] for point in compatible["points"]] == [20, 21, 22]
+    single = compatible["points"][2]
+    assert not single["sufficient"] and single["interval"]["low"] < .25
+    assert single["interval"]["high"] == pytest.approx(1)
     assert compatible["points"][1]["cost"] is None
     assert not compatible["points"][2]["costConnects"]
     assert compatible["repeatedFailures"] == [{"scenarioId": "success", "failedRuns": 2}]
