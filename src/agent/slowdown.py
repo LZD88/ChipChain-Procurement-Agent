@@ -61,7 +61,50 @@ def compare_windows(current, previous):
     return result
 
 
-async def slowdown(storage, actor, start, end, all_users):
+def _distribution(rows):
+    count = sum(n for _, n in rows)
+    rank = math.ceil(.95 * count)
+    for elapsed, n in sorted(rows):
+        rank -= n
+        if rank <= 0:
+            return count, elapsed
+    return 0, None
+
+
+def _summary(current, previous):
+    distributions = [_distribution(rows) for rows in (current, previous)]
+    (a, now), (b, before) = distributions
+    state = "insufficient"
+    if min(a, b) >= MIN_REQUESTS:
+        state = "slower" if now > before * 1.2 and now - before >= .5 else "stable"
+    return {"counts": [a, b], "candidates": [], "current": now, "previous": before, "state": state}
+
+
+async def historical(storage, actor, start, end, all_users):
+    # Compare whole minutes. The newest partial minute has not closed yet.
+    right = end.replace(second=0, microsecond=0)
+    left = start.replace(second=0, microsecond=0)
+    query = """SELECT bucket_at >= %s AS recent,route,latency_ms,SUM(samples) AS n
+               FROM agent_latency_minutes WHERE bucket_at >= %s AND bucket_at < %s"""
+    args = [left, left - (right - left), right]
+    if not all_users:
+        query += " AND owner_user_id=%s"
+        args.append(actor)
+    async with storage.cursor() as cur:
+        await cur.execute(query + " GROUP BY recent,route,latency_ms", args)
+        groups = [defaultdict(list), defaultdict(list)]
+        for row in await cur.fetchall():
+            groups[0 if row["recent"] else 1][row["route"]].append((row["latency_ms"]/1000, int(row["n"])))
+    result = _summary(*([item for values in period.values() for item in values] for period in groups))
+    result.update(aggregation="minute", start=left.isoformat()+"Z", end=right.isoformat()+"Z")
+    return result
+
+
+async def slowdown(storage, actor, start, end, all_users, *, use_history=False):
+    duration = end - start
+    if use_history and duration.total_seconds() >= 60:
+        return await historical(storage, actor, start, end, all_users)
+
     async def window(cur, left, right):
         query = """SELECT route, duration_seconds AS duration, JSON_EXTRACT(summary_json,'$.stages') AS stages
                    FROM agent_request_diagnostics
@@ -77,7 +120,23 @@ async def slowdown(storage, actor, start, end, all_users):
                 row["stages"] = json.loads(row["stages"])
         return rows
 
-    async with storage.cursor() as cur:
+    async with storage.cursor(transaction=True) as cur:
         current = await window(cur, start, end)
-        previous = await window(cur, start - (end - start), start)
+        previous = await window(cur, start - duration, start)
+        # Receipts survive early eviction. Never compare truncated samples as full windows.
+        query = """SELECT 1 FROM agent_diagnostic_receipts r
+                   WHERE r.created_at > %s AND r.created_at <= %s AND r.completed
+                     AND NOT EXISTS (SELECT 1 FROM agent_request_diagnostics d
+                                     WHERE d.request_id=r.request_id)"""
+        args = [start-duration, end]
+        if not all_users:
+            query += " AND r.owner_user_id=%s"
+            args.append(actor)
+        await cur.execute(query + " LIMIT 1", args)
+        missing = await cur.fetchone()
+    if missing or max(len(current), len(previous)) > MAX_REQUESTS:
+        if duration.total_seconds() >= 60:
+            return await historical(storage, actor, start, end, all_users)
+        if missing:
+            return {"state": "detail_missing", "counts": [len(current), len(previous)], "candidates": []}
     return compare_windows(current, previous)

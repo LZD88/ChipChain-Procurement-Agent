@@ -37,3 +37,48 @@ async def test_windows_are_scoped_and_boundary_is_counted_once(prompt_db, monkey
     with pytest.raises(HTTPException) as e:
         await diagnostics.slowdown_evidence(start,end,Response(),"alice",True)
     assert e.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_seven_days_uses_weighted_history_even_after_eviction(prompt_db, monkeypatch):
+    from agent.diagnostics import DiagnosticStore, RequestDiagnostic
+
+    monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    start = end - timedelta(days=7)
+    store = DiagnosticStore(prompt_db, max_records=1)
+    async def record(owner, stamp, seconds):
+        d = RequestDiagnostic()
+        d.owner, d.route, d.outcome = owner, "sandbox", "success"
+        summary = dict(d.finish(), durationSeconds=seconds, completedAt=stamp.isoformat())
+        await store.persist(summary)
+        await store.persist(summary)
+
+    for i in range(20):
+        await record("alice", start + timedelta(minutes=1), 2 if i < 19 else 9)
+    await record("bob", start + timedelta(minutes=2), 20)
+    data = await diagnostics.slowdown_evidence(start, end, Response(), "alice", False)
+    assert data["state"] == "insufficient" and data["previous"] is None
+    assert data["counts"] == [20, 0] and data["current"] == 2
+    for _ in range(20):
+        await record("alice", start - timedelta(days=1), 1)
+    data = await diagnostics.slowdown_evidence(start, end, Response(), "alice", False)
+    assert data["state"] == "slower" and data["counts"] == [20, 20]
+    assert data["previous"] == 1 and data["current"] == 2
+
+
+@pytest.mark.asyncio
+async def test_evicted_recent_window_falls_back_to_minutes_but_never_rounds_to_zero(prompt_db, monkeypatch):
+    from agent.diagnostics import DiagnosticStore, RequestDiagnostic
+
+    monkeypatch.setattr(diagnostics, "mysql_storage", prompt_db)
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    store = DiagnosticStore(prompt_db, max_records=1)
+    for seconds in (60, 15, 0):
+        d = RequestDiagnostic()
+        d.owner, d.route, d.outcome = "alice", "lightweight", "success"
+        await store.persist(dict(d.finish(), completedAt=(end - timedelta(seconds=seconds)).isoformat()))
+    data = await diagnostics.slowdown_evidence(end-timedelta(minutes=1), end, Response(), "alice")
+    assert data["aggregation"] == "minute" and data["counts"] == [2, 1]
+    short = await diagnostics.slowdown_evidence(end-timedelta(seconds=30), end, Response(), "alice")
+    assert short["state"] == "detail_missing"

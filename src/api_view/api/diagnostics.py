@@ -128,9 +128,11 @@ async def slowdown_evidence(start: datetime, end: datetime, response: Response,
         raise HTTPException(422, "请指定时区")
     left, right = (v.astimezone(timezone.utc).replace(tzinfo=None) for v in (start,end))
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    if left >= right or left - (right-left) < now - timedelta(days=7) or right > now + timedelta(minutes=1):
-        raise HTTPException(422, "两个对比时段必须在近七天内")
-    return await slowdown(mysql_storage, actor, left, right, all_users)
+    if (left >= right or right-left > timedelta(days=7) or right > now + timedelta(minutes=1)
+            or left < now - timedelta(days=7, minutes=1)):
+        raise HTTPException(422, "请选择最近七天内的时段")
+    return await slowdown(mysql_storage, actor, left, right, all_users,
+                          use_history=left - (right-left) < now - timedelta(days=7))
 
 @router.get("/budgets")
 async def budgets(response: Response, actor: str = Depends(require_user)):
