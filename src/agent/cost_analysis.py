@@ -5,6 +5,8 @@ from datetime import datetime, timedelta, timezone
 
 import aiomysql
 
+from agent.usage_budgets import usage_gap
+
 
 class Costs:
     def __init__(self):
@@ -41,10 +43,12 @@ class Comparison:
     def __init__(self):
         self.current, self.previous = Costs(), Costs()
 
-    def result(self):
+    def result(self, *, incomplete=False):
         current, previous = self.current.result(), self.previous.result()
         reason = None
-        if not self.current.requests or not self.previous.requests:
+        if incomplete:
+            reason = "incomplete_history"
+        elif not self.current.requests or not self.previous.requests:
             reason = "no_samples"
         elif any(group.measured != group.requests for group in (self.current, self.previous)):
             reason = "missing_prices"
@@ -136,31 +140,35 @@ async def cost_analysis(storage, actor, hours, *, all_users=False):
     end = datetime.now(timezone.utc)
     middle = end - timedelta(hours=hours)
     start = middle - timedelta(hours=hours)
-    # The table retains seven days. Stream bounded columns, never prompts or tool results.
+    # A receipt without its pricing record is missing evidence, never a zero-cost request.
     query = """
-        SELECT created_at, route, summary_json->>'$.taskType' AS task,
-               JSON_EXTRACT(summary_json,'$.usage') AS usage_json
-        FROM agent_request_diagnostics
-        WHERE created_at >= %s AND created_at < %s AND outcome IN ('success','failure')
+        SELECT r.created_at, c.route, c.task_type AS task, c.costs AS usage_json
+        FROM agent_diagnostic_receipts r
+        LEFT JOIN agent_cost_facts c ON c.request_id=r.request_id
+        WHERE r.created_at >= %s AND r.created_at < %s AND r.completed
     """
     params = [start.replace(tzinfo=None), end.replace(tzinfo=None)]
     if not all_users:
-        query += " AND owner_user_id=%s"
+        query += " AND r.owner_user_id=%s"
         params.append(actor)
     edge = middle.replace(tzinfo=None)
     groups = defaultdict(Comparison)
+    incomplete = await usage_gap(storage, None if all_users else actor, start, end)
     async with storage.pool.acquire() as connection:
         async with connection.cursor(aiomysql.SSDictCursor) as cursor:
             await cursor.execute(query, params)
             async for row in cursor:
                 usage = row["usage_json"]
+                if usage is None:
+                    incomplete = True
+                    continue
                 if isinstance(usage, (bytes, str)):
                     usage = json.loads(usage)
                 window = "current" if row["created_at"] >= edge else "previous"
                 add_request(groups, window, row["route"], row["task"], usage or {})
-    totals = groups.pop(("total", "all"), Comparison()).result()
+    totals = groups.pop(("total", "all"), Comparison()).result(incomplete=incomplete)
     by = {"task": [], "route": [], "model": []}
     for (dimension, key), values in sorted(groups.items()):
-        by[dimension].append({"name": key, **values.result()})
+        by[dimension].append({"name": key, **values.result(incomplete=incomplete)})
     return {"hours": hours, "since": start, "boundary": middle, "until": end,
-            "allUsers": all_users, "total": totals, "groups": by}
+            "allUsers": all_users, "incomplete": incomplete, "total": totals, "groups": by}

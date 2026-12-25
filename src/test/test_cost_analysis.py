@@ -120,3 +120,33 @@ async def test_incomplete_prices_and_changed_tariffs_suppress_savings(prompt_db)
     assert total["current"]["priced"] == 1 and total["current"]["requests"] == 2
     assert total["current"]["average"] == pytest.approx(.00024)
     assert total["reason"] == "missing_prices" and total["savingRate"] is None
+
+
+@pytest.mark.asyncio
+async def test_cost_comparison_survives_detail_eviction_and_rejects_history_gaps(prompt_db):
+    from agent.diagnostic_rollups import backfill
+
+    await record(prompt_db, 100, scale=9)
+    await record(prompt_db, 90, scale=1)
+    await record(prompt_db, 10, scale=2)
+    # Upgrade a database with receipts but no independent pricing records.
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("DELETE FROM agent_cost_facts")
+    await backfill(prompt_db)
+    await backfill(prompt_db)
+    await DiagnosticStore(prompt_db, max_records=2).persist()
+    data = await cost_analysis(prompt_db, "alice", 1)
+    assert data["total"]["previous"]["requests"] == 2
+    for item in [data["total"], *(row for rows in data["groups"].values() for row in rows)]:
+        assert item["savingRate"] == pytest.approx(.6)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("SELECT SUM(samples) AS n FROM agent_latency_minutes")
+        assert (await cur.fetchone())["n"] == 3
+        await cur.execute("DELETE FROM agent_cost_facts ORDER BY created_at LIMIT 1")
+    await backfill(prompt_db)
+    missing = await cost_analysis(prompt_db, "alice", 1)
+    assert missing["incomplete"] and missing["total"]["reason"] == "incomplete_history"
+    assert missing["total"]["savingRate"] is None
+    assert all(row["savingRate"] is None for rows in missing["groups"].values() for row in rows)
+    assert not (await cost_analysis(prompt_db, "bob", 1))["incomplete"]
+    assert (await cost_analysis(prompt_db, "bob", 1, all_users=True))["incomplete"]
