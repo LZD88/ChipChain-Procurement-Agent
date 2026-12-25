@@ -1,0 +1,30 @@
+name: Pillow stable recheck
+on:
+  schedule:
+    - cron: '17 1 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: pillow-stable-recheck-${{ github.ref }}
+  cancel-in-progress: false
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      ready: ${{ steps.pypi.outputs.ready }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: pypi
+        run: python3 scripts/check_pillow_release.py
+  recheck:
+    needs: release
+    if: needs.release.outputs.ready == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/python-audit
+      - name: Verify resolved stable version
+        run: python scripts/check_pillow_release.py --installed
