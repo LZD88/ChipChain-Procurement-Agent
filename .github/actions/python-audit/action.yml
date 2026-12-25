@@ -1,0 +1,21 @@
+name: Python dependency audit
+description: Run the same dependency checks for the required gate and the Pillow recheck
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: '3.12'
+        cache: pip
+    - shell: bash
+      run: python -m pip install -r requirements-dev.txt
+    - shell: bash
+      run: python -m pip check
+    # requirements.txt installs the editable local agent. Keep the original orjson exceptions only.
+    - shell: bash
+      run: >-
+        pip-audit -r requirements.txt --progress-spinner off
+        --ignore-vuln PYSEC-2026-4403
+        --ignore-vuln PYSEC-2026-4404
+        --ignore-vuln PYSEC-2026-4405
+        --ignore-vuln PYSEC-2026-4406

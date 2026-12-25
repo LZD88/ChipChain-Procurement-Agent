@@ -26,7 +26,13 @@ jobs:
       - run: npm test
       - run: npm run build
       - run: npm audit --audit-level=high
-  isolated-mysql:
+  dependency-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/python-audit
+  mysql-regression:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -60,15 +66,6 @@ jobs:
           python-version: '3.12'
           cache: pip
       - run: python -m pip install -r requirements-dev.txt
-      # requirements.txt installs the local editable project; --strict would reject "agent" as not-on-PyPI.
-      - run: python -m pip check
-      # orjson is pinned in pyproject.toml; review these four upstream advisories on every dependency bump.
-      - run: >-
-          pip-audit -r requirements.txt --progress-spinner off
-          --ignore-vuln PYSEC-2026-4403
-          --ignore-vuln PYSEC-2026-4404
-          --ignore-vuln PYSEC-2026-4405
-          --ignore-vuln PYSEC-2026-4406
       - run: python -m compileall -q src
       - name: Fixed scenarios, permissions, transactions and quality-loop regressions
         run: >-
@@ -88,5 +85,20 @@ jobs:
           src/test/test_evaluation_comparison.py src/test/test_prompt_execution.py
           src/test/test_prompt_lifecycle.py src/test/test_request_routing.py src/test/test_release_report.py
           src/test/test_prompt_canary_guard.py src/test/test_cost_analysis.py
+          src/test/test_usage_budgets.py src/test/test_slowdown_windows.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py
           src/test/test_standard_quote.py src/test/test_mcp_registration.py
+  # Keep the existing required check name. A skipped or cancelled job must also block it.
+  isolated-mysql:
+    needs: [mysql-regression, dependency-audit]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Require successful regression tests and dependency audit
+        env:
+          REGRESSION: ${{ needs.mysql-regression.result }}
+          AUDIT: ${{ needs.dependency-audit.result }}
+        run: |
+          echo "mysql-regression=$REGRESSION, dependency-audit=$AUDIT"
+          test "$REGRESSION" = success && test "$AUDIT" = success
