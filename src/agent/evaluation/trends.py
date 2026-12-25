@@ -5,9 +5,8 @@ from datetime import timezone
 import json
 from math import isfinite
 
-from agent.evaluation.analysis import execution_error
+from agent.evaluation.analysis import assessment, execution_error, sample_summary
 from agent.evaluation.metrics import report_metrics
-from agent.evaluation.analysis import sample_summary
 
 
 MAX_RUNS = 30
@@ -70,6 +69,7 @@ def build_trend(runs, samples):
 def _segments(runs, by_run):
     series = []
     previous_basis = previous_cases = previous_latency_basis = previous_cost_basis = None
+    previous_rated = None
     counters = []
     for run in runs:
         manifest = _json(run["manifest_json"], {})
@@ -95,9 +95,12 @@ def _segments(runs, by_run):
             series.append({"breakReasons": reasons, "points": [], "repeatedFailures": []})
             counters.append((Counter(), Counter()))
             previous_latency_basis = previous_cost_basis = None
+            previous_rated = None
 
         latency = metrics.get("latency_distribution") or {}
         eligible = frozenset((c["scenario_id"], c["repetition"]) for c in cases if not execution_error(c))
+        rated = frozenset((c["scenario_id"], c["repetition"]) for c in cases
+                          if not execution_error(c) and assessment(c) != "PENDING_REVIEW")
         if latency and 0 < len(eligible) < sample_count:
             # Older runs counted budget failures as timed answers. Recompute only
             # the display metric, keeping the original evidence unchanged.
@@ -117,6 +120,7 @@ def _segments(runs, by_run):
             "createdAt": beginning.isoformat(), "sampleCount": sample_count,
             **{key: summary[key] for key in ("passedCount", "pendingCount", "ratedCount", "executionErrorCount", "interval", "sufficient")},
             "p95Ms": p95 if latency_basis else None, "cost": cost,
+            "passConnects": bool(rated) and rated == previous_rated,
             "latencyConnects": latency_basis is not None and latency_basis == previous_latency_basis,
             "costConnects": cost_basis is not None and cost_basis == previous_cost_basis,
             "variant": {key: manifest.get(key) for key in ("modelId", "promptVersion", "skillVariant", "codeRevision")},
@@ -132,6 +136,7 @@ def _segments(runs, by_run):
         })
         previous_basis = basis if complete_basis and sample_count else None
         previous_cases = cases_key
+        previous_rated = rated
         previous_latency_basis, previous_cost_basis = latency_basis, cost_basis
 
     for segment, counts in zip(series, counters):

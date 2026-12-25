@@ -6,13 +6,28 @@ from httpx import ASGITransport, AsyncClient
 import pytest
 
 from agent.evaluation.repository import EvaluationRepository
-from agent.evaluation.trends import read_trend
+from agent.evaluation.trends import build_trend, read_trend
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from api_view.api import evaluations
 from api_view.auth import require_user
 from test_evaluation_manifest import manifest
 from test_evaluation_schema import payload
 from test_prompt_repository_mysql import prompt_db
+
+
+def test_pass_trend_breaks_on_timeout_and_changed_rated_samples():
+    steps = [("PASSED", "PASSED"), ("TIMED_OUT", "TIMED_OUT"), ("PASSED", "TIMED_OUT"),
+             ("TIMED_OUT", "PASSED"), ("TIMED_OUT", "FAILED")]
+    runs, cases = [], []
+    for i, statuses in enumerate(steps):
+        runs.append(dict(run_id=str(i), suite_id="s", suite_version=1, title="s",
+                         execution_mode="rule-contract", created_at=datetime.now(timezone.utc),
+                         manifest_json=manifest(), metrics_json=[]))
+        for scenario, status in zip(("a", "b"), statuses):
+            cases.append(dict(run_id=str(i), scenario_id=scenario, repetition=1, status=status))
+    segment, = build_trend(runs, cases)
+    assert [p["ratedCount"] for p in segment["points"]] == [2, 0, 1, 1, 1]
+    assert [p["passConnects"] for p in segment["points"]] == [False, False, False, False, True]
 
 
 @pytest.mark.asyncio
