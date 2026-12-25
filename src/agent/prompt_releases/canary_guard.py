@@ -102,34 +102,29 @@ class CanaryGuardMaintenance:
     def assess(self, state, observations, feedback):
         """Evaluate a snapshot without persisting a check or advancing the guard."""
         stable, canary = observations["cohorts"]["stable"], observations["cohorts"]["canary"]
-        evaluated = bool(
-            stable["completedCount"] >= self.policy.min_samples
-            and canary["completedCount"] >= self.policy.min_samples
-            and stable["durationSamples"] >= self.policy.min_samples
-            and canary["durationSamples"] >= self.policy.min_samples
-            and stable["usageSamples"] >= self.policy.min_samples
-            and canary["usageSamples"] >= self.policy.min_samples
-        )
+        minimum = self.policy.min_samples
+        success_ready = min(stable["completedCount"], canary["completedCount"]) >= minimum
+        timing_ready = min(stable["durationSamples"], canary["durationSamples"]) >= minimum
+        usage_ready = min(stable["usageSamples"], canary["usageSamples"]) >= minimum
+        samples_ready = success_ready and timing_ready and usage_ready
         reasons = []
-        if evaluated:
-            if (stable["successRate"] is not None and canary["successRate"] is not None
-                    and stable["successRate"] - canary["successRate"] > self.policy.success_drop):
-                reasons.append("success_rate_drop")
-            if (stable.get("durationSamples", 0) >= self.policy.min_samples
-                    and canary.get("durationSamples", 0) >= self.policy.min_samples
-                    and stable["p95Seconds"] is not None and canary["p95Seconds"] is not None
-                    and canary["p95Seconds"] > stable["p95Seconds"] * self.policy.p95_ratio + self.policy.p95_extra_seconds):
-                reasons.append("p95_regression")
-            # summarize() only prices complete usage, and returns None if any price is missing.
-            if comparable_costs(stable, canary):
-                stable_cost = stable["estimatedCostUsd"] / stable["usageSamples"]
-                canary_cost = canary["estimatedCostUsd"] / canary["usageSamples"]
-                if stable_cost > 0 and canary_cost > stable_cost * self.policy.cost_ratio:
-                    reasons.append("cost_regression")
-            if feedback.get("canary", 0) >= self.policy.min_negative_feedback:
-                reasons.append("negative_feedback")
+        if (success_ready and stable["successRate"] is not None and canary["successRate"] is not None
+                and stable["successRate"] - canary["successRate"] > self.policy.success_drop):
+            reasons.append("success_rate_drop")
+        if (timing_ready and stable["p95Seconds"] is not None and canary["p95Seconds"] is not None
+                and canary["p95Seconds"] > stable["p95Seconds"] * self.policy.p95_ratio + self.policy.p95_extra_seconds):
+            reasons.append("p95_regression")
+        if usage_ready and comparable_costs(stable, canary):
+            stable_cost = stable["estimatedCostUsd"] / stable["usageSamples"]
+            canary_cost = canary["estimatedCostUsd"] / canary["usageSamples"]
+            if stable_cost > 0 and canary_cost > stable_cost * self.policy.cost_ratio:
+                reasons.append("cost_regression")
+        if success_ready and feedback.get("canary", 0) >= self.policy.min_negative_feedback:
+            reasons.append("negative_feedback")
+        # Partial evidence may prove a regression, never a recovery or readiness to promote.
         return {
-            "active": True, "evaluated": evaluated, "reasons": reasons, "state": state,
+            "active": True, "evaluated": samples_ready or bool(reasons), "reasons": reasons, "state": state,
+            "samplesReady": samples_ready, "usageReady": usage_ready,
             "policy": self.policy.public(), "observations": observations,
             "feedback": {"stable": feedback.get("stable", 0), "canary": feedback.get("canary", 0)},
         }

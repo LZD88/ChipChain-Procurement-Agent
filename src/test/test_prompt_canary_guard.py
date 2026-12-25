@@ -222,3 +222,26 @@ async def test_guard_persists_count_and_debounces_multiple_instances(prompt_db):
         str(uuid4()), evaluated=False, reasons=[], min_interval_seconds=60
     ) == 0
     assert (await repository.guard_state())["reasons"] == []
+
+
+@pytest.mark.asyncio
+async def test_missing_usage_does_not_mask_failed_canary_or_allow_promotion(prompt_db):
+    repo, _, release = await activate_canary(prompt_db)
+    await add_samples(prompt_db, release, "stable", successes=20, durations=[1]*20, costs=[.01]*20)
+    await add_samples(prompt_db, release, "canary", successes=0, durations=[10]*20, costs=[.05]*20)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""
+            UPDATE prompt_request_samples SET sample_json=JSON_SET(sample_json,'$.usageState','unavailable')
+            WHERE release_id=%s AND cohort='canary' LIMIT 1
+        """, (release,))
+    service = PromptReleaseService(prompt_db)
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=service)
+    pending = await guard.check_once()
+    assert pending["outcome"] == "pending"
+    assert set(pending["reasons"]) == {"success_rate_drop", "p95_regression"}
+    advice = await service.release_advice(await repo.state(), pending["observations"],
+                                          await repo.guard_state(), policy=guard.policy)
+    assert advice["action"] == "observe" and not advice["samplesReady"] and not advice["costComparable"]
+    assert set(advice["reasons"]) == set(pending["reasons"])
+    assert (await guard.check_once())["outcome"] == "rollback"
+    assert (await repo.state())["status"] == "ROLLED_BACK"

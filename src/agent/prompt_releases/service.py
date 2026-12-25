@@ -32,7 +32,10 @@ class PromptReleaseService(PromptRepository):
         if observations["hours"] != policy.window_hours:
             return decision("observe", "观察窗口已变更，请刷新后再判断。")
         guard_check = CanaryGuardMaintenance(self.storage, policy=policy, service=self)
-        if not guard_check.assess(state, observations, {})["evaluated"]:
+        feedback = await self.feedback_counts(release, hours=policy.window_hours,
+                                              since=observations.get("since"), cur=promotion_cur)
+        report = guard_check.assess(state, observations, feedback)
+        if not report["evaluated"]:
             return decision("observe", f"两组各需至少 {policy.min_samples} 条完成、耗时和用量记录，样本仍不足。",
                             samplesReady=False, offlinePassed=None)
         # The locked promotion path already checked the selected (possibly renewed) gate.
@@ -44,14 +47,11 @@ class PromptReleaseService(PromptRepository):
                     gate_valid = gate["candidate_version"] == state["canary"]
             except (ReleaseConflict, ValueError):
                 pass
-        feedback = await self.feedback_counts(release, hours=policy.window_hours,
-                                              since=observations.get("since"), cur=promotion_cur)
-        report = guard_check.assess(state, observations, feedback)
         stable, trial = (observations["cohorts"][name] for name in ("stable", "canary"))
-        evidence = {"offlinePassed": gate_valid, "samplesReady": report["evaluated"]}
+        evidence = {"offlinePassed": gate_valid, "samplesReady": report["samplesReady"]}
         if promotion_cur is None and (await self.state())["revision"] != state["revision"]:
             return decision("observe", "版本已变化，请刷新后重新判断。")
-        comparable = comparable_costs(stable, trial)
+        comparable = report["usageReady"] and comparable_costs(stable, trial)
         labels = {"success_rate_drop": "成功率下降", "p95_regression": "P95 变慢",
                   "cost_regression": "单次费用上涨", "negative_feedback": "负反馈增加"}
         reasons = report["reasons"]
