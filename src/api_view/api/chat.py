@@ -851,7 +851,7 @@ def _start_chat_job(execution, stream, run, *, finish_diagnostic=None, prompt_ad
             if diagnostic is not None:
                 diagnostic.outcome = "failure" if outcome == "partial" else outcome
             if finish_diagnostic is not None:
-                finish_diagnostic()
+                await finish_diagnostic()
         return outcome == "cancelled" and run.persisted
 
     return execution.start(

@@ -130,9 +130,11 @@ class ChatRecovery:
                                  diagnostic.request_id, claim.checkpoint_id)
             writer = getattr(app.state, "diagnostic_store", None) if app else None
 
-            def finish_recovered_diagnostic(current=diagnostic, sink=writer):
+            async def finish_recovered_diagnostic(current=diagnostic, sink=writer):
                 if sink:
-                    sink.submit(current.finish())
+                    pending = sink.submit(current.finish())
+                    if pending is not None:
+                        await asyncio.shield(pending)
 
             diagnostic_token = CURRENT_DIAGNOSTIC.set(diagnostic)
             usage_token = CURRENT_USAGE.set(diagnostic.usage)

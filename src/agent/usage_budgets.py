@@ -1,9 +1,12 @@
 """Owner-scoped daily advisory budgets, independent of diagnostic detail retention."""
+import asyncio
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+import sqlite3
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
+from agent import usage_outbox
 
 BEIJING = timezone(timedelta(hours=8))
 DDL = """CREATE TABLE IF NOT EXISTS agent_usage_budgets (
@@ -72,6 +75,30 @@ def _accumulate(buckets, key, usage, *, model=False):
             row["incomplete"] = True
 
 
+def mark_usage_gap(storage, actor, stamp):
+    """Last resort if both MySQL and the local outbox are unavailable."""
+    if storage is None:
+        return
+    gaps = getattr(storage, "usage_gaps", {})
+    today = datetime.now(BEIJING).date()
+    key = actor, stamp.astimezone(BEIJING).date()
+    first, last = gaps.get(key, (stamp, stamp))
+    gaps[key] = min(first, stamp), max(last, stamp)
+    storage.usage_gaps = {k: v for k, v in gaps.items() if (today - k[1]).days <= 7}
+
+
+async def usage_gap(storage, actor, start, end):
+    if any((actor is None or actor == owner) and first < end and last >= start
+           for (owner, _), (first, last) in getattr(storage, "usage_gaps", {}).items()):
+        return True
+    path = usage_outbox.outbox_path(storage)
+    try:
+        return path is not None and await asyncio.to_thread(usage_outbox.has_pending, path, actor, start, end)
+    except (OSError, sqlite3.Error):
+        # If local evidence can't be read, never advertise a complete comparison.
+        return True
+
+
 async def daily_budgets(storage, actor, *, now=None):
     instant = (now or datetime.now(timezone.utc)).astimezone(BEIJING)
     start = instant.replace(hour=0,minute=0,second=0,microsecond=0)
@@ -82,6 +109,8 @@ async def daily_budgets(storage, actor, *, now=None):
         rules = list(await cur.fetchall())
     if not rules:
         return result
+    # Read the pending marker before MySQL totals so a concurrent replay can't hide a gap.
+    gap = await usage_gap(storage, actor, start, start + timedelta(days=1))
     async with storage.cursor() as cur:
         await cur.execute("""SELECT dimension,target,unit,amount,incomplete
                              FROM agent_daily_usage WHERE owner_user_id=%s AND usage_day=%s""",
@@ -91,7 +120,7 @@ async def daily_budgets(storage, actor, *, now=None):
         key = row["dimension"], row["target"], row["unit"]
         total = totals.get(key, {})
         row["used"] = total.get("amount", Decimal(0))
-        row["incomplete"] = bool(total.get("incomplete")) or (
+        row["incomplete"] = gap or bool(total.get("incomplete")) or (
             row["dimension"] == "model" and ("model", "", row["unit"]) in totals)
     for row in rules:
         used, limit = row["used"], row.pop("daily_limit")

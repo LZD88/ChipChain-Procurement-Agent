@@ -12,7 +12,7 @@ from uuid import uuid4
 from langchain_core.callbacks import BaseCallbackHandler
 from prometheus_client import Counter, Histogram
 from agent.prompt_releases.usage import UsageRecorder
-from agent import diagnostic_rollups
+from agent import diagnostic_rollups, usage_outbox
 
 CURRENT_DIAGNOSTIC = ContextVar("request_diagnostic", default=None)
 BUCKETS = (.01,.05,.1,.25,.5,1,2,5,10,20,30,60,120,300,600)
@@ -32,7 +32,7 @@ MODEL_CALLS = Counter("agent_model_calls_v2_total", "Accounting coverage", ("mod
 MODEL_COST = Counter("agent_model_known_cost_v2_total", "Known cost subtotal by currency; consult coverage", ("currency",))
 COST_COVERAGE = Counter("agent_model_cost_coverage_v2_total", "Requests by cost completeness", ("state",))
 DIAGNOSTIC_WRITES = Counter("agent_diagnostic_writes_total", "Diagnostic exporter outcomes", ("outcome",))
-from agent.usage_budgets import DDL as BUDGET_DDL
+from agent.usage_budgets import DDL as BUDGET_DDL, mark_usage_gap
 
 DDL = {**diagnostic_rollups.DDL, "agent_usage_budgets": BUDGET_DDL, "agent_request_diagnostics": """CREATE TABLE IF NOT EXISTS agent_request_diagnostics (
  request_id CHAR(36) PRIMARY KEY, owner_user_id VARCHAR(32) NOT NULL,
@@ -161,9 +161,32 @@ class DiagnosticStore:
         self._prune_due = 0
         self.retention_days, self.max_records = retention_days, max_records
         self.task = None
+        self._waiting = set()
+        self._outbox = usage_outbox.outbox_path(storage)
+        self._recovery = None
 
     def start(self):
         self.task = asyncio.create_task(self._run())
+        if self._outbox is not None:
+            self._recovery = asyncio.create_task(self._recover_usage())
+
+    async def _recover_usage(self):
+        # Read without holding a SQLite transaction across a network operation.
+        # A second worker or a restart can repeat the batch after a lost acknowledgement.
+        while True:
+            try:
+                batch = await asyncio.to_thread(usage_outbox.pending_batch, self._outbox, 32)
+                if batch:
+                    async with asyncio.timeout(5), self.storage.cursor(transaction=True) as cur:
+                        await diagnostic_rollups.lock_counters(cur)
+                        for completed, summary in batch:
+                            await diagnostic_rollups.record(cur, summary, completed)
+                    await asyncio.to_thread(usage_outbox.acknowledge, self._outbox, batch)
+                    DIAGNOSTIC_WRITES.labels("metering_replayed").inc(len(batch))
+                    continue
+            except Exception:
+                DIAGNOSTIC_WRITES.labels("replay_failed").inc()
+            await asyncio.sleep(15)
 
     def submit(self, summary):
         if not summary or not summary.get("owner"):
@@ -171,7 +194,54 @@ class DiagnosticStore:
         try:
             self.queue.put_nowait(summary)
         except asyncio.QueueFull:
-            DIAGNOSTIC_WRITES.labels("dropped_capacity").inc()
+            # Only slow down producers after streaming has finished. Keep a strong
+            # reference until the put or the independent metering write finishes.
+            DIAGNOSTIC_WRITES.labels("backpressure").inc()
+            task = asyncio.create_task(self._wait_for_space(summary))
+            self._waiting.add(task)
+            task.add_done_callback(self._waiting.discard)
+            return task
+
+    async def _wait_for_space(self, summary):
+        try:
+            async with asyncio.timeout(1):
+                await self.queue.put(summary)
+        except TimeoutError:
+            try:
+                await self._meter_only(summary)
+            except asyncio.CancelledError:
+                await self._missing(summary)
+                raise
+        except asyncio.CancelledError:
+            await self._missing(summary)
+            raise
+
+    async def _missing(self, *summaries):
+        if self._outbox is not None:
+            try:
+                await asyncio.to_thread(usage_outbox.enqueue, self._outbox, summaries)
+                DIAGNOSTIC_WRITES.labels("metering_deferred").inc(len(summaries))
+                return
+            except Exception:
+                DIAGNOSTIC_WRITES.labels("outbox_failed").inc(len(summaries))
+        for summary in summaries:
+            stamp = summary.get("completedAt")
+            mark_usage_gap(self.storage, summary["owner"],
+                           datetime.fromisoformat(stamp) if stamp else datetime.now(timezone.utc))
+        DIAGNOSTIC_WRITES.labels("metering_gap").inc(len(summaries))
+
+    async def _meter_only(self, summary):
+        # A lost commit acknowledgement is safe to replay: record() claims the
+        # request ID in the same transaction as its counters.
+        try:
+            stamp = summary.get("completedAt")
+            completed = datetime.fromisoformat(stamp).astimezone(timezone.utc).replace(tzinfo=None) if stamp else None
+            async with asyncio.timeout(3), self.storage.cursor(transaction=True) as cur:
+                await diagnostic_rollups.lock_counters(cur)
+                await diagnostic_rollups.record(cur, summary, completed)
+            DIAGNOSTIC_WRITES.labels("metered_only").inc()
+        except Exception:
+            await self._missing(summary)
 
     async def persist(self, summary=None):
         async with self.storage.cursor(transaction=True) as cur:
@@ -216,19 +286,34 @@ class DiagnosticStore:
                         DIAGNOSTIC_WRITES.labels("stored").inc()
                         break
                     except Exception:
-                        if attempt: DIAGNOSTIC_WRITES.labels("failed").inc()
-                        else: await asyncio.sleep(.1)
+                        if attempt:
+                            DIAGNOSTIC_WRITES.labels("failed").inc()
+                            await self._meter_only(summary)
+                        else:
+                            await asyncio.sleep(.1)
+            except asyncio.CancelledError:
+                await self._missing(summary)
+                raise
             finally:
                 self.queue.task_done()
 
     async def close(self):
+        if self._waiting:
+            await asyncio.gather(*self._waiting, return_exceptions=True)
         try:
             async with asyncio.timeout(3): await self.queue.join()
         except TimeoutError:
             DIAGNOSTIC_WRITES.labels("shutdown_pending").inc(self.queue.qsize())
-        if self.task:
-            self.task.cancel()
-            await asyncio.gather(self.task,return_exceptions=True)
+            remaining = []
+            while not self.queue.empty():
+                remaining.append(self.queue.get_nowait())
+                self.queue.task_done()
+            if remaining:
+                await self._missing(*remaining)
+        tasks = [task for task in (self.task, self._recovery) if task]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def current_stage(name):

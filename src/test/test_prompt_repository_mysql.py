@@ -1,4 +1,5 @@
 import asyncio
+from dataclasses import replace
 from datetime import timedelta
 from uuid import uuid4
 
@@ -13,8 +14,9 @@ from agent.prompt_releases.repository import PromptRepository, ReleaseConflict, 
 
 
 @pytest_asyncio.fixture
-async def prompt_db():
+async def prompt_db(tmp_path, monkeypatch):
     base = MySQLSettings.from_env()
+    monkeypatch.setenv("AGENT_USAGE_OUTBOX_DIR", str(tmp_path / "usage-outbox"))
     database = "prompt_test_" + uuid4().hex[:12]
     admin = await aiomysql.connect(**base.connection_options())
     pool = None
@@ -22,7 +24,7 @@ async def prompt_db():
         async with admin.cursor() as cur:
             await cur.execute(f"CREATE DATABASE `{database}` CHARACTER SET utf8mb4 COLLATE utf8mb4_bin")
         pool = await aiomysql.create_pool(**base.connection_options(), db=database, minsize=2, maxsize=5)
-        storage = MySQLStorage(base)
+        storage = MySQLStorage(replace(base, database=database))
         storage.pool = pool
         async with storage.cursor() as cur:
             for ddl in APPLICATION_DDL.values():

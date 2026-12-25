@@ -18,14 +18,16 @@ class RequestDiagnosticsMiddleware:
         diagnostic_token = CURRENT_DIAGNOSTIC.set(diagnostic)
         usage_token = CURRENT_USAGE.set(diagnostic.usage)
 
-        def finish_diagnostic():
+        async def finish_diagnostic():
             if not diagnostic.owner:
                 return
             try:
                 summary = diagnostic.finish()
                 writer = getattr(scope["app"].state, "diagnostic_store", None) if scope.get("app") else None
                 if writer:
-                    writer.submit(summary)
+                    pending = writer.submit(summary)
+                    if pending is not None:
+                        await asyncio.shield(pending)
             except Exception:
                 DIAGNOSTIC_WRITES.labels("finalize_failed").inc()
 
@@ -51,7 +53,7 @@ class RequestDiagnosticsMiddleware:
         finally:
             try:
                 if not state.get("request_diagnostic_deferred"):
-                    finish_diagnostic()
+                    await finish_diagnostic()
             finally:
                 CURRENT_USAGE.reset(usage_token)
                 CURRENT_DIAGNOSTIC.reset(diagnostic_token)
