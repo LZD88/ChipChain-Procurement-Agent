@@ -57,7 +57,15 @@
               <details class="advanced"><summary>只邀请指定账号试用（可选）</summary><label>试用账号<input v-model="allowlist" placeholder="多个账号用英文逗号分隔" /></label><p class="hint small">只在这些账号中按上述比例选择用户，并非每个受邀账号都会命中。留空则面向所有用户。</p></details>
               <button class="primary" :disabled="!canTrial" @click="publish('canary')">{{ state.canary === selected ? '调整试用范围' : '开启小范围试用' }}</button><p class="hint small">{{ trialHint }}</p>
             </template>
-            <div v-if="state.canary" class="trial-observation"><strong>试用效果还需要多少样本？</strong><div v-for="arm in ['stable','canary']" :key="arm" class="sample-row"><span>{{ arm === 'stable' ? '正式版本' : '试用版本' }}</span><b>完成 {{ observations?.cohorts?.[arm]?.completedCount || 0 }} · 耗时 {{ observations?.cohorts?.[arm]?.durationSamples || 0 }} · 费用 {{ observations?.cohorts?.[arm]?.usageSamples || 0 }} / {{ guardMinimumSamples }}</b></div><p class="hint small">{{ enoughSamples ? (promotionBlocked ? advice?.reason || '请刷新后重新检查试用效果。' : '线上样本已达标，全面启用前会再次检查。') : `两组都需至少 ${guardMinimumSamples} 条完成、耗时和费用样本。现在可以回到聊天页继续使用，稍后再来查看。` }}</p><p class="auto-guard" :class="{ warning: guardBreaching }"><strong>自动止损</strong>{{ autoGuardText }}</p></div>
+            <div v-if="state.canary" class="trial-observation">
+              <strong>试用数据是否充足？</strong>
+              <div v-for="{ name, data } in trialSamples" :key="name" class="sample-row">
+                <span>{{ name }}</span>
+                <b :class="{ missing: !data.sufficient }">耗时 {{ data.durationSamples || 0 }}/{{ data.completedCount || 0 }} · 完整用量 {{ data.usageSamples || 0 }}/{{ data.completedCount || 0 }}</b>
+              </div>
+              <p class="hint small">两组每项至少 {{ guardMinimumSamples }} 条，且各占已完成请求的 {{ guardCoverage }}% 以上。</p>
+              <p class="auto-guard" :class="{ warning: guardBreaching }"><strong>自动止损</strong>{{ autoGuardText }}</p>
+            </div>
             <div v-if="capabilities.maintain" class="actions"><button v-if="state.canary" :disabled="busy || !state.enabled || !enoughSamples || promotionBlocked" @click="publish('promote')">全面启用试用版</button><button v-if="state.canary || state.previousStable" class="danger" :disabled="busy || !state.enabled" @click="publish('rollback')">恢复原有版本</button></div><p v-if="state.canary || state.previousStable" class="hint small">恢复后，新请求使用原有版本；正在执行或等待确认的任务仍按原规则完成。</p>
           </section>
         </div>
@@ -108,23 +116,23 @@ const promotionBlocked = computed(() => {
   return !check?.samplesReady || !check.costComparable || !!check.reasons?.length ||
     !!check.consecutiveBreaches || (!check.offlinePassed && !(canTrial.value && gate.value.candidateVersion === state.value.canary))
 })
-const enoughSamples = computed(() => !guardConfigurationInvalid.value && observations.value?.hours === observations.value?.canaryGuard?.policy?.windowHours && ['stable', 'canary'].every(arm => {
-  const cohort = observations.value?.cohorts?.[arm]
-  return cohort?.completedCount >= guardMinimumSamples.value && cohort?.durationSamples >= guardMinimumSamples.value && cohort?.usageSamples >= guardMinimumSamples.value
-}))
+const trialSamples = computed(() => ['stable', 'canary'].map(arm => ({
+  name: arm === 'stable' ? '正式版本' : '试用版本',
+  data: observations.value?.cohorts?.[arm] ?? {},
+})))
+const enoughSamples = computed(() => !guardConfigurationInvalid.value && advice.value?.samplesReady &&
+  observations.value?.hours === observations.value?.canaryGuard?.policy?.windowHours &&
+  trialSamples.value.every(({ data }) => data.sufficient))
 const guardMinimumSamples = computed(() => observations.value?.canaryGuard?.policy?.minSamples ?? 20)
+const guardCoverage = computed(() => observations.value?.canaryGuard?.policy?.minCoveragePercent ?? 95)
 const guardReleaseMatches = computed(() => observations.value?.canaryGuard?.releaseId === observations.value?.releaseId)
 const guardBreaching = computed(() => guardConfigurationInvalid.value || (observations.value?.canaryGuard?.policy?.enabled && guardReleaseMatches.value && !!observations.value?.canaryGuard?.reasons?.length))
-const guardTelemetryReady = computed(() => ['stable','canary'].every(arm => {
-  const cohort = observations.value?.cohorts?.[arm]
-  return cohort?.completedCount >= guardMinimumSamples.value && cohort?.durationSamples >= guardMinimumSamples.value && cohort?.usageSamples >= guardMinimumSamples.value
-}))
 const autoGuardText = computed(() => {
   const guard = observations.value?.canaryGuard
   if (!guard || guard.policy?.configurationError) return '自动检查配置无效，请管理员检查环境变量。'
   if (!guard.policy?.enabled) return '当前未启用自动检查。'
   if (guard.releaseId !== observations.value?.releaseId) return '已切换试用版本，正在等待自动止损状态更新。'
-  if (!guardTelemetryReady.value) return '完成、耗时或费用样本不足，暂不判定自动止损。'
+  if (!guard.reasons?.length && !enoughSamples.value) return '数据不足，仍会检查已能判断的异常。'
   if (!guard.reasons?.length) return '上次检查未记录异常。连续劣化会自动恢复正式版。'
   const labels = { success_rate_drop: '成功率下降', p95_regression: 'P95 变慢', cost_regression: '单次成本升高', negative_feedback: '人工负反馈增加' }
   return `${guard.reasons.map(reason => labels[reason] || reason).join('、')}；已连续 ${guard.consecutiveBreaches || 0} / ${guard.policy?.consecutiveBreaches || 3} 次，达到阈值后自动恢复正式版。`
@@ -220,7 +228,7 @@ onBeforeUnmount(() => { disposed = true; selectionEpoch++; progressEpoch++; clea
 .release-page button.primary{background:#11775f;color:#fff;border-color:#11775f}.release-page button.primary:hover:enabled{background:#0d604c}.release-page button.danger{color:#a33830}.release-page button:disabled{background:#edf1f3;border-color:#d3dde1;color:#617580;cursor:not-allowed}.release-page button.full-button{width:100%;margin-top:10px}.release-page button.text-button{padding:4px 0;min-height:36px;margin:0;background:none;border:0;color:#11765f;font-size:14px;font-weight:500;text-decoration:underline;text-underline-offset:4px}.release-page button:focus-visible,.release-page a:focus-visible,.release-page summary:focus-visible{outline:3px solid #13836e;outline-offset:3px}
 .advanced{margin:18px 0;padding-top:16px;border-top:1px solid #dfe7ea}.advanced summary{cursor:pointer;color:#4e6772;font-size:14px;line-height:1.8}.chosen-version{display:flex;flex-direction:column;gap:6px;padding:16px 18px;margin-bottom:14px;border-radius:10px;background:#f0f6f3}.chosen-version small{color:#536873;font-size:13px}.chosen-version strong{font-size:16px;font-weight:600;overflow-wrap:anywhere}
 .test-progress{border:1px solid #dce5e2;border-radius:10px;padding:18px;margin:16px 0}.run-row+.run-row{margin-top:18px}.run-row>div{display:flex;justify-content:space-between;gap:12px;font-size:14px}.run-row>div>span{color:#536873}.run-row progress{width:100%;height:8px;accent-color:#13836e;margin:12px 0 6px;display:block;border:0;border-radius:5px;overflow:hidden}.run-row progress::-webkit-progress-bar{background:#e7efed}.run-row progress::-webkit-progress-value{background:#13836e}.run-row small{color:#536873;font-size:13px}
-.gate{padding:18px;border-radius:10px;margin-top:16px;background:#fff0e6;color:#8e3e29;line-height:1.8}.gate.passed{background:#e3f2e9;color:#16604b}.gate p{font-size:14px;margin:6px 0}.gate small{font-size:13px}.warning{font-size:14px;line-height:1.8;color:#875226;background:#fff5e5;padding:12px 14px;border-radius:8px}.trial-observation{border-top:1px solid #dfe7ea;margin-top:20px;padding-top:20px}.trial-observation>strong{font-size:15px}.sample-row{display:flex;justify-content:space-between;gap:12px;padding-top:12px;font-size:14px}.sample-row b{color:#11765f}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
+.gate{padding:18px;border-radius:10px;margin-top:16px;background:#fff0e6;color:#8e3e29;line-height:1.8}.gate.passed{background:#e3f2e9;color:#16604b}.gate p{font-size:14px;margin:6px 0}.gate small{font-size:13px}.warning{font-size:14px;line-height:1.8;color:#875226;background:#fff5e5;padding:12px 14px;border-radius:8px}.trial-observation{border-top:1px solid #dfe7ea;margin-top:20px;padding-top:20px}.trial-observation>strong{font-size:15px}.sample-row{display:flex;justify-content:space-between;gap:12px;padding-top:12px;font-size:14px}.sample-row b{color:#11765f}.sample-row b.missing{color:#875226}.actions{display:flex;gap:8px;flex-wrap:wrap;margin-top:14px}
 .table-scroll{overflow:auto}.release-page table{width:100%;border-collapse:collapse;font-size:15px;white-space:nowrap;font-variant-numeric:tabular-nums}.release-page th,.release-page td{text-align:left;padding:16px 14px;border-bottom:1px solid #dfe7ea}.release-page th{font-size:14px;color:#4d6470;font-weight:600;background:#f7f9fa}.release-page td small{display:block;color:#875226;font-size:13px;margin-top:5px}.release-page pre{white-space:pre-wrap;overflow-wrap:anywhere;max-height:360px;overflow:auto;font:13px/1.8 Consolas,"Microsoft YaHei UI",monospace;background:#f5f8f7;padding:16px;border-radius:8px}.release-page dd{margin:4px 0 14px;font-size:14px;overflow-wrap:anywhere}.release-page dt{color:#536873;font-size:14px}.history-panel ol{padding:0;list-style:none}.history-panel li{display:flex;justify-content:space-between;gap:16px;padding:14px 0;border-bottom:1px solid #e7edef;font-size:14px;line-height:1.8}.history-panel li span{color:#536873}
 @media(max-width:1000px){.columns{grid-template-columns:minmax(0,1fr)}.release-breadcrumb{display:none}.summary{gap:12px}.summary article{padding:20px}.summary strong{font-size:20px}.steps a{gap:8px;padding-inline:8px;font-size:14px}}
 @media(max-width:600px){.release-page{padding-top:18px}.release-header{gap:12px;padding-bottom:16px}.release-page .back-link{padding-inline:12px;font-size:14px;gap:7px}.release-page .refresh-button{padding-inline:12px;font-size:14px}.hero{align-items:stretch;flex-direction:column;gap:20px;padding:24px 0}.hero h1{font-size:27px}.release-page .help-button{width:100%;min-width:0;padding:13px 16px}.summary{grid-template-columns:minmax(0,1fr)}.summary article{gap:5px}.steps{grid-template-columns:minmax(0,1fr);gap:0}.steps a{padding:9px 12px}.panel{padding:22px 18px}.panel h2{font-size:19px}.history-panel li{flex-direction:column;gap:3px}}

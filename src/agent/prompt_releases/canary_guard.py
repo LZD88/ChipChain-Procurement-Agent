@@ -15,6 +15,7 @@ from .service import PromptReleaseService
 
 logger = logging.getLogger(__name__)
 POLICY_VERSION = "prompt-canary-guard-v1"
+MIN_COVERAGE_PERCENT = 95
 CHECKS = Counter("agent_prompt_canary_guard_checks_total", "Canary guard evaluation outcomes", ("outcome",))
 AUTO_ROLLBACKS = Counter(
     "agent_prompt_canary_auto_rollback_total", "Automatic canary rollbacks by reason", ("reason",)
@@ -70,11 +71,23 @@ class CanaryGuardPolicy:
             min_negative_feedback=_number("PROMPT_CANARY_GUARD_NEGATIVE_FEEDBACK", 3, kind=int, minimum=1, maximum=100),
         )
 
+    def sample_gaps(self, cohort):
+        """Check each metric against this arm's completed requests, without rounding."""
+        total = cohort["completedCount"]
+        if total < self.min_samples:
+            return [f"完成 {total} 条"]
+        return [
+            f"{label} {count}/{total}"
+            for label, count in (("耗时", cohort["durationSamples"]), ("用量", cohort["usageSamples"]))
+            if count < self.min_samples or count * 100 < total * MIN_COVERAGE_PERCENT
+        ]
+
     def public(self):
         return {
             "policyVersion": POLICY_VERSION, "enabled": self.enabled,
             "intervalSeconds": self.interval_seconds, "windowHours": self.window_hours,
             "minSamples": self.min_samples, "consecutiveBreaches": self.consecutive_breaches,
+            "minCoveragePercent": MIN_COVERAGE_PERCENT,
             "successDrop": self.success_drop, "p95Ratio": self.p95_ratio,
             "p95ExtraSeconds": self.p95_extra_seconds, "costRatio": self.cost_ratio,
             "minNegativeFeedback": self.min_negative_feedback,
@@ -106,7 +119,8 @@ class CanaryGuardMaintenance:
         success_ready = min(stable["completedCount"], canary["completedCount"]) >= minimum
         timing_ready = min(stable["durationSamples"], canary["durationSamples"]) >= minimum
         usage_ready = min(stable["usageSamples"], canary["usageSamples"]) >= minimum
-        samples_ready = success_ready and timing_ready and usage_ready
+        gaps = {name: self.policy.sample_gaps(arm) for name, arm in (("stable", stable), ("canary", canary))}
+        samples_ready = not any(gaps.values())
         reasons = []
         if (success_ready and stable["successRate"] is not None and canary["successRate"] is not None
                 and stable["successRate"] - canary["successRate"] > self.policy.success_drop):
@@ -124,7 +138,7 @@ class CanaryGuardMaintenance:
         # Partial evidence may prove a regression, never a recovery or readiness to promote.
         return {
             "active": True, "evaluated": samples_ready or bool(reasons), "reasons": reasons, "state": state,
-            "samplesReady": samples_ready, "usageReady": usage_ready,
+            "samplesReady": samples_ready, "usageReady": usage_ready, "sampleGaps": gaps,
             "policy": self.policy.public(), "observations": observations,
             "feedback": {"stable": feedback.get("stable", 0), "canary": feedback.get("canary", 0)},
         }

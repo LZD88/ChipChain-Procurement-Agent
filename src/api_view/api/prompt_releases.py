@@ -134,15 +134,19 @@ async def observations(response: Response, hours: int = Query(24, ge=1, le=720),
         policy = guard_policy.public()
         effective_hours = guard_policy.window_hours
     except ValueError:
+        guard_policy = None
         policy = {"enabled": False, "configurationError": True}
         effective_hours = hours
     data = await execute(repo.observations(effective_hours))
+    for arm, cohort in data["cohorts"].items():
+        if arm in {"stable", "canary"}:
+            cohort["sufficient"] = guard_policy is not None and not guard_policy.sample_gaps(cohort)
     guard = await execute(repo.guard_state())
     if not data.get("releaseId") or guard["releaseId"] != data.get("releaseId"):
         guard = {"releaseId": None, "consecutiveBreaches": 0, "reasons": [], "updatedAt": None}
     response.headers["Cache-Control"] = "no-store"
     state = {**await execute(repo.state()), "enabled": enabled()}
-    advice = await execute(repo.release_advice(state, data, guard)) if state.get("canary") else None
+    advice = await execute(repo.release_advice(state, data, guard, policy=guard_policy)) if state.get("canary") else None
     return {**data, "canaryGuard": {**guard, "policy": policy}, "releaseAdvice": advice}
 
 

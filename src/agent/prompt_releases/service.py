@@ -36,8 +36,12 @@ class PromptReleaseService(PromptRepository):
                                               since=observations.get("since"), cur=promotion_cur)
         report = guard_check.assess(state, observations, feedback)
         if not report["evaluated"]:
-            return decision("observe", f"两组各需至少 {policy.min_samples} 条完成、耗时和用量记录，样本仍不足。",
-                            samplesReady=False, offlinePassed=None)
+            gaps = report["sampleGaps"]
+            details = "，".join(label + "、".join(gaps[arm])
+                               for arm, label in (("stable", "正式版"), ("canary", "试用版")) if gaps[arm])
+            return decision("observe", f"{details}。两组耗时和完整用量各需至少 {policy.min_samples} 条，"
+                            f"且分别覆盖至少 {report['policy']['minCoveragePercent']}% 的已完成请求。",
+                            samplesReady=False, offlinePassed=None, sampleGaps=gaps)
         # The locked promotion path already checked the selected (possibly renewed) gate.
         gate_valid = promotion_cur is not None
         if not gate_valid:

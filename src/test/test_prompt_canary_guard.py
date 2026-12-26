@@ -5,7 +5,7 @@ import pytest
 
 from agent.prompt_releases.bundles import builtin_bundle, canonical
 from agent.prompt_releases.canary_guard import CanaryGuardMaintenance, CanaryGuardPolicy
-from agent.prompt_releases.repository import PromptRepository
+from agent.prompt_releases.repository import PromptRepository, ReleaseConflict
 from agent.prompt_releases.service import PromptReleaseService
 from test_prompt_repository_mysql import prompt_db
 
@@ -104,8 +104,47 @@ async def test_cost_comparison_uses_only_metered_requests(prompt_db, stable_n, c
                           costs=[unit_cost] * n)
         await add_unmetered_samples(prompt_db, release_id, cohort, count=40 - n)
     report = await CanaryGuardMaintenance(prompt_db, policy=policy()).inspect()
-    assert report["evaluated"]
+    assert not report["samplesReady"] and report["evaluated"] is breach
     assert ("cost_regression" in report["reasons"]) is breach
+
+
+@pytest.mark.asyncio
+async def test_promotion_requires_both_metrics_in_each_cohort(prompt_db):
+    from test_prompt_lifecycle import complete_synthetic_pair
+
+    service = PromptReleaseService(prompt_db)
+    await service.initialize("alice")
+    version = await service.create_version({**builtin_bundle().roles, "main": "覆盖率检查"}, "alice", "覆盖率")
+    pair = await service.pair(version.version, "alice")
+    await complete_synthetic_pair(prompt_db, pair)
+    gate = await service.gate(pair["stableRunId"], pair["candidateRunId"], "alice")
+    live = await service.transition("canary", "alice", expected_revision=1, idempotency_key="start",
+                                    gateId=gate["gateId"])
+    for arm in ("stable", "canary"):
+        await add_samples(prompt_db, live["releaseId"], arm, successes=100, durations=[1]*100, costs=[.01]*100)
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""UPDATE prompt_request_samples
+            SET sample_json=JSON_SET(sample_json,'$.usageState','unavailable')
+            WHERE cohort='canary' LIMIT 80""")
+    guard = CanaryGuardMaintenance(prompt_db, policy=policy(), service=service)
+    await service.record_canary_guard(live["releaseId"], evaluated=True, reasons=["p95_regression"])
+    waiting = await guard.check_once()
+    assert waiting["outcome"] == "insufficient" and waiting["consecutiveBreaches"] == 1
+    await service.reset_canary_guard()
+    with pytest.raises(ReleaseConflict, match="20/100"):
+        await service.transition("promote", "alice", expected_revision=2, idempotency_key="low-usage")
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""UPDATE prompt_request_samples SET sample_json=JSON_SET(sample_json,'$.usageState','complete')
+            WHERE cohort='canary' AND sample_json->>'$.usageState'='unavailable' LIMIT 75""")
+        await cur.execute("""UPDATE prompt_request_samples SET sample_json=JSON_REMOVE(sample_json,'$.durationSeconds')
+            WHERE cohort='stable' LIMIT 6""")
+    with pytest.raises(ReleaseConflict, match="94/100"):
+        await service.transition("promote", "alice", expected_revision=2, idempotency_key="low-timing")
+    async with prompt_db.cursor(transaction=True) as cur:
+        await cur.execute("""UPDATE prompt_request_samples SET sample_json=JSON_SET(sample_json,'$.durationSeconds',1)
+            WHERE cohort='stable' AND sample_json->'$.durationSeconds' IS NULL LIMIT 1""")
+    promoted = await service.transition("promote", "alice", expected_revision=2, idempotency_key="covered")
+    assert promoted["stable"] == version.version
 
 
 @pytest.mark.asyncio

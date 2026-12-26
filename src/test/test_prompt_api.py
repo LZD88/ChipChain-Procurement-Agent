@@ -104,9 +104,15 @@ def test_progress_database_failure_is_retryable(client, monkeypatch):
 def test_observations_include_server_owned_canary_guard_policy(client):
     web, actor, repo = client
     actor["name"] = "viewer"
+    repo.observations.return_value["cohorts"] = {
+        "stable": {"completedCount": 100, "durationSamples": 95, "usageSamples": 95},
+        "canary": {"completedCount": 100, "durationSamples": 95, "usageSamples": 20},
+    }
     response = web.get('/api/prompt-releases/observations')
     assert response.status_code == 200
     payload = response.json()
     assert payload["canaryGuard"]["policy"]["policyVersion"] == "prompt-canary-guard-v1"
+    assert payload["canaryGuard"]["policy"]["minCoveragePercent"] == 95
+    assert payload["cohorts"]["stable"]["sufficient"] and not payload["cohorts"]["canary"]["sufficient"]
     assert payload["canaryGuard"]["consecutiveBreaches"] == 0
     repo.observations.assert_awaited_once_with(24)
