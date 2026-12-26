@@ -1,10 +1,11 @@
+import asyncio
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 import json
 import pytest
 from fastapi import HTTPException, Response
 
-from agent.slowdown import compare_windows
+from agent.slowdown import compare_windows, slowdown
 from api_view.api import diagnostics
 from test_prompt_repository_mysql import prompt_db
 
@@ -102,3 +103,50 @@ async def test_evicted_recent_window_falls_back_to_minutes_but_never_rounds_to_z
     assert data["aggregation"] == "minute" and data["counts"] == [2, 1]
     short = await diagnostics.slowdown_evidence(end-timedelta(seconds=30), end, Response(), "alice")
     assert short["state"] == "detail_missing"
+
+
+@pytest.mark.asyncio
+async def test_pending_slow_requests_pause_both_windows_until_replay(prompt_db):
+    from agent.diagnostics import DiagnosticStore, RequestDiagnostic
+    from agent.mysql_storage import MySQLStorage
+
+    end = datetime.now(timezone.utc).replace(second=0, microsecond=0) - timedelta(minutes=1)
+    span = timedelta(minutes=10)
+
+    def event(stamp, seconds):
+        request = RequestDiagnostic()
+        request.owner, request.route, request.outcome = "alice", "lightweight", "success"
+        return dict(request.finish(), completedAt=stamp.isoformat(), durationSeconds=seconds)
+
+    async def compare(right=end, owner="alice", *, history=False, everyone=False):
+        stop = right.replace(tzinfo=None)
+        return await slowdown(prompt_db, owner, stop - span, stop, everyone, use_history=history)
+
+    online = DiagnosticStore(prompt_db)
+    for stamp in (end - span, end):
+        for _ in range(20):
+            await online.persist(event(stamp, 1))
+    assert (await compare())["state"] == "stable"
+    offline = DiagnosticStore(MySQLStorage(prompt_db.settings))
+    offline.start()
+    try:
+        for _ in range(2):
+            offline.submit(event(end, 15))
+    finally:
+        await offline.close()
+
+    for result in (await compare(), await compare(end + span, history=True),
+                   await compare(owner="bob", everyone=True)):
+        assert result["state"] == "incomplete" and not result["candidates"]
+        assert "current" not in result and "previous" not in result
+    assert (await compare(owner="bob"))["state"] == "insufficient"
+    assert (await compare(end + 2 * span))["state"] == "insufficient"
+    online.start()
+    try:
+        async with asyncio.timeout(5):
+            while (result := await compare())["state"] == "incomplete":
+                await asyncio.sleep(.02)
+    finally:
+        await online.close()
+    assert result["state"] == "slower" and result["counts"] == [22, 20]
+    assert (result["previous"], result["current"]) == (1, 15)

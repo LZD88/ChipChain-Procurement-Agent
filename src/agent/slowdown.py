@@ -1,7 +1,10 @@
 """Compare completed requests in adjacent owner-scoped windows, without prompt content."""
 from collections import defaultdict
+from datetime import timedelta, timezone
 import json
 import math
+
+from agent.usage_budgets import usage_gap
 
 MIN_REQUESTS = 20
 MAX_REQUESTS = 2000
@@ -104,10 +107,25 @@ def _summary(current, previous):
     return {"counts": [a, b], "candidates": [], "current": now, "previous": before, "state": state}
 
 
+async def _missing_requests(storage, actor, start, end, all_users):
+    # Both latency windows are (left, right]. The outbox uses [left, right) in UTC.
+    tick = timedelta(microseconds=1)
+    left = start - (end - start)
+    return await usage_gap(storage, None if all_users else actor,
+                           left.replace(tzinfo=timezone.utc) + tick, end.replace(tzinfo=timezone.utc) + tick)
+
+
+def _incomplete():
+    return {"state": "incomplete", "counts": [None, None], "candidates": []}
+
+
 async def historical(storage, actor, start, end, all_users):
     # Compare whole minutes. The newest partial minute has not closed yet.
     right = end.replace(second=0, microsecond=0)
     left = start.replace(second=0, microsecond=0)
+    window = {"aggregation": "minute", "start": left.isoformat()+"Z", "end": right.isoformat()+"Z"}
+    if await _missing_requests(storage, actor, left, right, all_users):
+        return {**_incomplete(), **window}
     query = """SELECT bucket_at >= %s AS recent,route,latency_ms,SUM(samples) AS n
                FROM agent_latency_minutes WHERE bucket_at >= %s AND bucket_at < %s"""
     args = [left, left - (right - left), right]
@@ -121,7 +139,7 @@ async def historical(storage, actor, start, end, all_users):
             groups[0 if row["recent"] else 1][row["route"]].append((row["latency_ms"]/1000, int(row["n"])))
     result = _summary(*([item for values in period.values() for item in values] for period in groups))
     _route_changes(result, groups, historical=True)
-    result.update(aggregation="minute", start=left.isoformat()+"Z", end=right.isoformat()+"Z")
+    result.update(window)
     return result
 
 
@@ -129,6 +147,8 @@ async def slowdown(storage, actor, start, end, all_users, *, use_history=False):
     duration = end - start
     if use_history and duration.total_seconds() >= 60:
         return await historical(storage, actor, start, end, all_users)
+    if await _missing_requests(storage, actor, start, end, all_users):
+        return _incomplete()
 
     async def window(cur, left, right):
         query = """SELECT route, duration_seconds AS duration, JSON_EXTRACT(summary_json,'$.stages') AS stages
