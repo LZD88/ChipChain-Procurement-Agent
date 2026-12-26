@@ -22,7 +22,7 @@ def _groups(rows):
         for stage in row["stages"] or []:
             kind = stage.get("stage")
             start, end = stage.get("start"), stage.get("end")
-            if kind not in ("model", "tool", "sandbox", "preparation", "classification"):
+            if kind not in ("model", "tool", "sandbox", "preparation", "classification", "input_check"):
                 continue
             if not all(type(v) in (float, int) and math.isfinite(v) for v in (start, end)):
                 continue

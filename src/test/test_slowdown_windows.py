@@ -10,6 +10,26 @@ from api_view.api import diagnostics
 from test_prompt_repository_mysql import prompt_db
 
 
+def test_input_check_regression_is_visible_alongside_the_route():
+    from agent.diagnostics import RequestDiagnostic
+
+    def window(delay):
+        ticks = iter((0, 0, delay, delay + .9))
+        request = RequestDiagnostic(clock=lambda: next(ticks))
+        request.route, request.outcome = "lightweight", "success"
+        with request.stage("input_check"):
+            pass
+        summary = request.finish()
+        return [dict(route=summary["route"], duration=summary["durationSeconds"], stages=summary["stages"])] * 20
+
+    result = compare_windows(window(4.1), window(.1))
+    candidates = {row["kind"]: row for row in result["candidates"]}
+    assert "route" in candidates
+    check = candidates["input_check"]
+    assert check["current"] - check["previous"] == pytest.approx(4)
+    assert check["count"] == check["previousCount"] == 20
+
+
 def test_parallel_intervals_are_not_added_or_ranked_without_a_baseline():
     def rows(n):
         span = dict(stage="model", name="example", start=0, end=n)
