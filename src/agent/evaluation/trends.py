@@ -69,7 +69,7 @@ def build_trend(runs, samples):
 def _segments(runs, by_run):
     series = []
     previous_basis = previous_cases = previous_latency_basis = previous_cost_basis = None
-    previous_rated = None
+    previous_rated = previous_config = None
     counters = []
     for run in runs:
         manifest = _json(run["manifest_json"], {})
@@ -95,7 +95,7 @@ def _segments(runs, by_run):
             series.append({"breakReasons": reasons, "points": [], "repeatedFailures": []})
             counters.append((Counter(), Counter()))
             previous_latency_basis = previous_cost_basis = None
-            previous_rated = None
+            previous_rated = previous_config = None
 
         latency = metrics.get("latency_distribution") or {}
         eligible = frozenset((c["scenario_id"], c["repetition"]) for c in cases if not execution_error(c))
@@ -114,16 +114,22 @@ def _segments(runs, by_run):
             # Equal counts alone do not imply the same samples were measured.
             latency_basis = eligible
         cost, cost_basis = _cost(metrics.get("estimated_model_cost") or {}, sample_count) if sample_count else (None, None)
+        config = (manifest.get("providerId"), manifest.get("modelConfigFingerprint"))
+        same_config = config == previous_config
+        same_price = cost_basis is not None and cost_basis == previous_cost_basis
         point = {
             "runId": run["run_id"], "suiteId": run["suite_id"], "suiteTitle": run["title"],
             "suiteVersion": run["suite_version"], "executionMode": run["execution_mode"],
             "createdAt": beginning.isoformat(), "sampleCount": sample_count,
             **{key: summary[key] for key in ("passedCount", "pendingCount", "ratedCount", "executionErrorCount", "interval", "sufficient")},
             "p95Ms": p95 if latency_basis else None, "cost": cost,
-            "passConnects": bool(rated) and rated == previous_rated,
-            "latencyConnects": latency_basis is not None and latency_basis == previous_latency_basis,
-            "costConnects": cost_basis is not None and cost_basis == previous_cost_basis,
-            "variant": {key: manifest.get(key) for key in ("modelId", "promptVersion", "skillVariant", "codeRevision")},
+            "passConnects": same_config and bool(rated) and rated == previous_rated,
+            "latencyConnects": same_config and latency_basis is not None and latency_basis == previous_latency_basis,
+            "costConnects": same_config and same_price,
+            "priceConnects": same_price,
+            "variant": {key: manifest.get(key) for key in (
+                "modelId", "providerId", "modelConfigFingerprint", "promptVersion", "skillVariant", "codeRevision"
+            )},
         }
         series[-1]["points"].append(point)
         failed, interrupted = counters[-1]
@@ -136,7 +142,7 @@ def _segments(runs, by_run):
         })
         previous_basis = basis if complete_basis and sample_count else None
         previous_cases = cases_key
-        previous_rated = rated
+        previous_rated, previous_config = rated, config
         previous_latency_basis, previous_cost_basis = latency_basis, cost_basis
 
     for segment, counts in zip(series, counters):

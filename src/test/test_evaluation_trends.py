@@ -15,6 +15,23 @@ from test_evaluation_schema import payload
 from test_prompt_repository_mysql import prompt_db
 
 
+def test_trend_preserves_distinct_configs_of_the_same_model():
+    runs, cases = [], []
+    fingerprints = ["a"*64, "a"*63+"b"]
+    for i, fingerprint in enumerate(fingerprints):
+        config = manifest(executionMode="experiment", modelId="deepseek-flash", providerId="gateway",
+                          modelConfigFingerprint=fingerprint, promptVersion="v1", deploymentFingerprint="d"*64)
+        runs.append(dict(run_id=str(i), suite_id="suite", suite_version=1, title="suite",
+                         execution_mode="experiment", created_at=datetime.now(timezone.utc),
+                         manifest_json=config, metrics_json=[]))
+        cases.append(dict(run_id=str(i), scenario_id="same", repetition=1, status="PASSED"))
+    segment, = build_trend(runs, cases)
+    assert [(p["variant"]["providerId"], p["variant"]["modelConfigFingerprint"]) for p in segment["points"]] == [
+        ("gateway", fingerprint) for fingerprint in fingerprints
+    ]
+    assert not segment["points"][1]["passConnects"]
+
+
 def test_pass_trend_breaks_on_timeout_and_changed_rated_samples():
     steps = [("PASSED", "PASSED"), ("TIMED_OUT", "TIMED_OUT"), ("PASSED", "TIMED_OUT"),
              ("TIMED_OUT", "PASSED"), ("TIMED_OUT", "FAILED")]
