@@ -227,15 +227,8 @@ class OpenSandboxBackend(BaseSandbox):
                 responses.append(FileUploadResponse(path=path, error="invalid_path"))
                 continue
             try:
-                # 将 bytes 转换为字符串用于写入
-                if isinstance(content, bytes):
-                    try:
-                        content_str = content.decode("utf-8")
-                    except UnicodeDecodeError:
-                        content_str = content.decode("latin-1")
-                else:
-                    content_str = str(content)
-                upload_entries.append(WriteEntry(path=path, data=content_str, mode=0o644))
+                # Preserve binary payloads. The SDK encodes strings as UTF-8.
+                upload_entries.append(WriteEntry(path=path, data=content, mode=0o644))
                 responses.append(FileUploadResponse(path=path, error=None))
             except Exception as e:
                 responses.append(FileUploadResponse(path=path, error=str(e)))
