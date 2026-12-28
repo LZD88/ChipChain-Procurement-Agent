@@ -1,0 +1,42 @@
+{
+  "startedAt": "2026-12-28T05:53:18.629398+00:00",
+  "targetSeconds": 1800,
+  "intervalSeconds": 10,
+  "instances": 2,
+  "ordersPerInstance": [
+    167,
+    166
+  ],
+  "crossInstanceReplay": true,
+  "duplicateInjected": 1,
+  "verifiedDeadLetters": 1,
+  "brokerRecoveryVerified": true,
+  "elapsedSeconds": 1800.86,
+  "evidence": {
+    "orders": 333,
+    "details": 333,
+    "requests": 333,
+    "events": 333,
+    "outbox": 333,
+    "consumed": 333,
+    "failed": 0,
+    "pending": 0,
+    "retried": 1,
+    "inventory": 120,
+    "verified": 333
+  },
+  "metrics": [
+    {
+      "events_duplicates": 1,
+      "events_consumed": 167,
+      "outbox_published": 165
+    },
+    {
+      "events_duplicates": 0,
+      "events_consumed": 166,
+      "outbox_published": 168
+    }
+  ],
+  "passed": true,
+  "completed30Minutes": true
+}
