@@ -70,6 +70,8 @@ jobs:
       - name: Fixed scenarios, permissions, transactions and quality-loop regressions
         run: >-
           python -m pytest -q
+          src/test/test_chat_stream_contract.py src/test/test_chat_benchmark.py
+          src/test/test_platform_contracts.py src/test/test_business_value.py
           src/test/test_execution_integrity.py src/test/test_chat_run_status_api.py src/test/test_chat_debug_log.py
           src/test/test_chat_erp_recovery.py src/test/test_pending_chat_history.py src/test/test_evaluation_worker.py
           src/test/test_chat_runs_mysql.py src/test/test_restart_scale_integration.py

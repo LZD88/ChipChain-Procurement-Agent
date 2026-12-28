@@ -1,0 +1,78 @@
+{
+  "format": 1,
+  "repository": "agent",
+  "provides": {
+    "chat.sse": {
+      "version": "1.0.0",
+      "operations": [
+        "POST /api/chat/stream",
+        "POST /api/chat/{thread_id}/resume"
+      ],
+      "guarantees": ["session.thread_id", "progress.stage", "prompt_version.version", "token.content", "tool_start.tool_call_id", "tool_args.args", "tool_result.tool_call_id", "tool_end.tool_call_id", "interrupt.interrupt_type", "usage", "error.message", "done"]
+    },
+    "evaluation.http": {
+      "version": "1.0.0",
+      "operations": [
+        "GET /api/evaluations/queue",
+        "GET /api/evaluations/runs/{run_id}",
+        "POST /api/evaluations/tasks",
+        "POST /api/evaluations/runs/{run_id}/cancel",
+        "POST /api/evaluations/runs/{run_id}/retry-failed",
+        "GET /api/evaluations/feedback"
+      ],
+      "guarantees": ["Cookie", "X-Requested-With", "Idempotency-Key", "no-store", "tasks.202.runId", "evaluation:view", "evaluation:maintain"]
+    },
+    "release.http": {
+      "version": "1.0.0",
+      "operations": [
+        "GET /api/prompt-releases/state",
+        "GET /api/prompt-releases/history",
+        "GET /api/prompt-releases/observations",
+        "GET /api/prompt-releases/report",
+        "POST /api/prompt-releases/pairs",
+        "POST /api/prompt-releases/gates",
+        "GET /api/prompt-releases/evaluations/{run_id}",
+        "POST /api/prompt-releases/{action}"
+      ],
+      "guarantees": ["Cookie", "X-Requested-With", "no-store", "rollback.without.evaluation"]
+    },
+    "diagnostics.http": {
+      "version": "1.1.0",
+      "operations": [
+        "GET /api/diagnostics/business-value",
+        "GET /api/diagnostics/costs",
+        "GET /api/diagnostics/requests",
+        "GET /api/diagnostics/requests/{request_id}",
+        "GET /api/diagnostics/slowdown",
+        "GET /api/diagnostics/budgets"
+      ],
+      "guarantees": ["Cookie", "no-store", "diagnostics:view", "business-value.null-if-empty", "business-value.knownCosts-by-currency"]
+    }
+  },
+  "requires": {
+    "chat.sse": {
+      "version": "1.0.0",
+      "operations": [
+        "POST /api/chat/stream",
+        "POST /api/chat/{thread_id}/resume"
+      ],
+      "guarantees": ["session.thread_id", "progress.stage", "prompt_version.version", "token.content", "tool_start.tool_call_id", "tool_args.args", "tool_result.tool_call_id", "tool_end.tool_call_id", "interrupt.interrupt_type", "usage", "error.message", "done"]
+    },
+    "orders.http": {
+      "version": "1.0.0",
+      "operations": [
+        "POST /api/orders/create",
+        "GET /api/orders/idempotency/{key}"
+      ],
+      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key"]
+    },
+    "sandbox.files": {
+      "version": "1.0.0",
+      "operations": [
+        "upload_files",
+        "download_files"
+      ],
+      "guarantees": ["absolute-path", "invalid_path", "preserve-order", "binary-roundtrip"]
+    }
+  }
+}

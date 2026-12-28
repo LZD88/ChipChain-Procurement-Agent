@@ -24,6 +24,8 @@
 
 ## 系统架构
 
+[四仓协议与联调](docs/platform-contracts.md) · [并发分段、压测和故障演练](docs/evidence/README.md)
+
 [![芯片采购助手系统架构图，展示固定回复、轻量问答、标准比价和完整采购流程四条路径](docs/architecture/request-flow.png)](docs/architecture/request-flow.png)
 
 [查看高清大图](docs/architecture/request-flow.png) · [可编辑 SVG 源图](docs/architecture/request-flow.svg) · [请求分流说明](docs/request-routing.md)
@@ -86,7 +88,20 @@ PYTHONPATH=src python -m mcp_server.server_main
 python start_web.py
 ```
 
-Web 启动器使用后端 8090、前端 3000。独立的命令行交互入口为
+Web 启动器使用聊天后端 8090、前端 3000，独立评测 API 8091 接收 `/api/evaluations/*`，发布 API 8092 接收 `/api/prompt-releases/*`。用户反馈 `/api/feedback` 和诊断留在聊天后端。配置见 [数据库和发布隔离](docs/evaluation-database.md)。首次运行先初始化助手数据库，可访问 `http://127.0.0.1:8091/health` 检查评测服务。健康仅代表接口和数据库可用，队列中的 Worker 心跳单独查看。
+
+评测 API 和 Worker 用独立进程与连接池。默认 `python start_web.py` 用日常组合，仅启动助手前后端及已配置的必要网关和沙箱。用 `python start_web.py --profile evaluation` 加入评测和发布，`--profile full` 允许额外启动配置的 Langfuse 和链路上报。已启用的网关鉴权始终生效。加 `--plan` 可在启动前查看服务选择。本地 Worker 仅在设置 `START_EVALUATION_WORKER=true` 后加入评测或完整组合，请先配置好独立数据库。规则评测无需模型密钥。评测 Worker 用命令行或启动器启动时，走网关只使用 `LLM_GATEWAY_EVALUATION_KEY`，直连模型时只使用 `EVALUATION_MODEL_API_KEY`，默认都为空。已有独立服务时，观测中心用 `--evaluation-api-url` 指向对应地址。独立运行评测进程时在项目根目录设置 `PYTHONPATH=src`，然后分别运行以下命令。
+
+```powershell
+python -m uvicorn api_view.evaluation_main:app --host 127.0.0.1 --port 8091
+# 另开终端运行发布管理
+python -m uvicorn api_view.release_main:app --host 127.0.0.1 --port 8092
+python -m agent.evaluation.worker
+```
+
+评测任务、结果与发布评测证据存放在独立 MySQL 实例。API 用受限账号核验在线会话及权限，默认最多 3 个评测连接和 2 个在线连接，等待超过 1 秒返回 503。Worker 无需连接在线库。缺少配置、同实例分库或未初始化时拒绝启动评测服务。新建、迁移及回退步骤见[评测数据库隔离](docs/evaluation-database.md)。
+
+独立的命令行交互入口为
 `python src/test/agent_test.py`。MCP 工具的真实业务集成测试统一保留在
 `tests/test_all_tools.py`，需要手动运行。已移除引用不存在 graph 对象的旧 LangGraph CLI 配置。
 
