@@ -12,13 +12,19 @@ class AgentIdleTimeout(RuntimeError):
 async def with_idle_timeout(iterator, seconds: int = 90):
     """如果 Agent 长时间没有任何事件，结束流并向用户返回错误。"""
     async_iterator = iterator.__aiter__()
-    while True:
-        try:
-            yield await asyncio.wait_for(async_iterator.__anext__(), timeout=seconds)
-        except StopAsyncIteration:
-            return
-        except TimeoutError as exc:
-            raise AgentIdleTimeout("智能助手响应超时，请重试。会话和问题已为您保留。") from exc
+    try:
+        while True:
+            try:
+                yield await asyncio.wait_for(async_iterator.__anext__(), timeout=seconds)
+            except StopAsyncIteration:
+                return
+            except TimeoutError as exc:
+                raise AgentIdleTimeout("智能助手响应超时，请重试。会话和问题已为您保留。") from exc
+    finally:
+        close = getattr(async_iterator, "aclose", None)
+        if close is not None:
+            await close()
+
 
 def extract_subagent_name(namespace: tuple) -> str:
     """
