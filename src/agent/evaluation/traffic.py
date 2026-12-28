@@ -2,6 +2,7 @@
 import re
 
 from agent.evaluation.online_failures import redact_question
+from agent.data_domains import online
 from agent.prompt_releases.bundles import digest
 
 
@@ -22,7 +23,7 @@ def masked_question(text: str) -> str:
 
 
 async def preview_traffic(storage, actor: str) -> list[dict]:
-    async with storage.cursor() as cur:
+    async with online(storage).cursor() as cur:
         await cur.execute("""
             SELECT m.thread_id,m.message_index,m.message->>'$.content' AS question
             FROM session_display_messages m JOIN chat_threads t ON t.thread_id=m.thread_id

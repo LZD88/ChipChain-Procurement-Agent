@@ -14,7 +14,7 @@ from fastapi.responses import Response as RawResponse
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 from fastapi.middleware.cors import CORSMiddleware
 
-from api_view.api import auth, chat, decisions, evaluations, history
+from api_view.api import auth, chat, decisions, history
 from api_view.agent_loader import agent_loader
 from agent.logging_config import configure_logging
 from api_view.observability import configure_opentelemetry
@@ -39,14 +39,10 @@ async def lifespan(app: FastAPI):
     from agent.diagnostics import DiagnosticStore
     app.state.diagnostic_store = DiagnosticStore(mysql_storage)
     app.state.diagnostic_store.start()
-    from api_view.queue_metrics import QueueMetrics
-    app.state.queue_metrics = QueueMetrics(mysql_storage)
-    app.state.queue_metrics.start()
     logger.info("采购助手就绪，初始化耗时 %.1f 秒", perf_counter() - started)
     try:
         yield
     finally:
-        await app.state.queue_metrics.close()
         await app.state.diagnostic_store.close()
         await platform_integrations.stop()
         await agent_loader.shutdown()
@@ -90,7 +86,6 @@ app.include_router(chat.router, prefix="/api", tags=["对话"])
 # 历史记录相关接口
 app.include_router(history.router, prefix="/api", tags=["历史记录"])
 app.include_router(decisions.router, prefix="/api", tags=["决策证据"])
-app.include_router(evaluations.router, prefix="/api", tags=["决策评测"])
 from api_view.api import prompt_releases
 app.include_router(prompt_releases.router, prefix="/api", tags=["提示词发布"])
 from api_view.api import integrations

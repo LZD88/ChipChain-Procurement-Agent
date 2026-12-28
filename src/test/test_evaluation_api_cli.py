@@ -128,6 +128,7 @@ def api(monkeypatch):
     async def has_capability(username, capability):
         return capability in grants.get(username, set())
 
+    monkeypatch.setattr(evaluations.mysql_storage, "evaluation", repository, raising=False)
     monkeypatch.setattr(evaluations, "EvaluationRepository", lambda _storage: repository)
     monkeypatch.setattr(evaluations.mysql_storage, "has_capability", has_capability)
     from unittest.mock import AsyncMock

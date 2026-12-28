@@ -20,6 +20,7 @@ from agent.evaluation.reporting import portable_report, render_markdown
 from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository, evaluation_time
 from agent.evaluation.schemas import EvaluationSuite, publish_suite
 from agent.mysql_storage import mysql_storage
+from agent.data_domains import evaluation
 from agent.evaluation.workbench import TrafficReplayRequest
 from api_view.auth import require_same_origin_request, require_user
 from agent.evaluation.workbench import (
@@ -146,7 +147,7 @@ async def list_suites(
     size: int = Query(20, ge=1, le=100),
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="SUITE_LIST",
                      resource_type="EVALUATION_SUITE")
     rows = await repository.list_suites(page=page, size=size)
@@ -161,7 +162,7 @@ async def suite_detail(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="SUITE_READ",
                      resource_type="EVALUATION_SUITE", resource_id=suite_id)
     row = await repository.get_suite(suite_id, version)
@@ -177,7 +178,7 @@ async def publish_evaluation_suite(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=True, action="SUITE_PUBLISH",
                      resource_type="EVALUATION_SUITE", resource_id=body.suite.suiteId)
     published = publish_suite(body.suite, version=body.version)
@@ -208,7 +209,7 @@ async def list_runs(
     suiteId: str | None = Query(None),
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="RUN_LIST",
                      resource_type="EVALUATION_RUN")
     rows = await repository.list_runs(page=page, size=size, suite_id=suiteId)
@@ -222,7 +223,7 @@ async def create_run(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     manifest = body.manifest
     if manifest.retry is not None:
         raise _error(422, "重跑范围必须由服务端根据原报告生成")
@@ -236,7 +237,7 @@ async def create_run(
     if suite["content_fingerprint"] != manifest.suiteFingerprint:
         raise _error(422, "运行清单与已发布套件指纹不一致")
     from agent.evaluation.quality_loop import ensure_executable
-    await _workbench_action(ensure_executable(mysql_storage,manifest.suiteId,manifest.suiteVersion))
+    await _workbench_action(ensure_executable(evaluation(mysql_storage),manifest.suiteId,manifest.suiteVersion))
     run_id = str(uuid.uuid4())
     await repository.create_run(
         run_id=run_id,
@@ -262,14 +263,14 @@ async def run_detail(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="RUN_READ",
                      resource_type="EVALUATION_RUN", resource_id=run_id)
     report = await repository.get_report(run_id)
     if report is None:
         raise _error(404, "评测运行不存在")
     _no_store(response)
-    return portable_report({**report,'reviews':await reviews_for_run(mysql_storage,run_id)})
+    return portable_report({**report,'reviews':await reviews_for_run(evaluation(mysql_storage),run_id)})
 
 
 @router.post("/runs/{run_id}/cancel", status_code=202)
@@ -278,7 +279,7 @@ async def cancel_run(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=True, action="RUN_CANCEL",
                      resource_type="EVALUATION_RUN", resource_id=run_id)
     run = await repository.get_run(run_id)
@@ -301,7 +302,7 @@ async def set_baseline(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=True, action="BASELINE_SET",
                      resource_type="EVALUATION_SUITE", resource_id=body.suiteId)
     try:
@@ -325,7 +326,7 @@ async def get_baseline(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="BASELINE_READ",
                      resource_type="EVALUATION_SUITE", resource_id=suite_id)
     row = await repository.get_baseline(suite_id=suite_id, execution_mode=execution_mode)
@@ -343,7 +344,7 @@ async def compare_evaluation_runs(
     response: Response,
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="RUN_COMPARE",
                      resource_type="EVALUATION_RUN", resource_id=body.candidateRunId)
     candidate = await repository.get_report(body.candidateRunId)
@@ -393,13 +394,13 @@ async def export_run(
     format: Literal["json", "markdown"] = Query("json"),
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="RUN_EXPORT",
                      resource_type="EVALUATION_RUN", resource_id=run_id)
     report = await repository.get_report(run_id)
     if report is None:
         raise _error(404, "评测运行不存在")
-    report={**report,'reviews':await reviews_for_run(mysql_storage,run_id)}
+    report={**report,'reviews':await reviews_for_run(evaluation(mysql_storage),run_id)}
     body = portable_report(report)
     await repository.record_audit(
         actor_user_id=actor, action="RUN_EXPORT", resource_type="EVALUATION_RUN",
@@ -416,10 +417,10 @@ async def export_run(
 
 
 async def _workbench_access(actor, response, *, maintain=False, action="WORKBENCH_READ"):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=maintain, action=action, resource_type="EVALUATION_WORKBENCH")
     _no_store(response)
-    return Workbench(mysql_storage)
+    return Workbench(evaluation(mysql_storage))
 
 
 async def _workbench_action(awaitable):
@@ -438,12 +439,12 @@ async def evaluation_trends(
     limit: int = Query(20, ge=1, le=MAX_RUNS),
     actor: str = Depends(require_user),
 ):
-    repository = EvaluationRepository(mysql_storage)
+    repository = EvaluationRepository(evaluation(mysql_storage))
     await _authorize(repository, actor=actor, maintain=False, action="TREND_READ",
                      resource_type="EVALUATION_SUITE", resource_id=suite_id)
     _no_store(response)
     try:
-        return await read_trend(mysql_storage, suite_id=suite_id, limit=limit)
+        return await read_trend(evaluation(mysql_storage), suite_id=suite_id, limit=limit)
     except TrendSampleLimit as exc:
         raise _error(422, str(exc)) from None
 
@@ -458,7 +459,7 @@ async def workbench_catalog(response: Response, actor: str = Depends(require_use
 async def evaluation_queue(response: Response, actor: str = Depends(require_user)):
     await _workbench_access(actor,response)
     from agent.evaluation.operations import queue_status
-    return await queue_status(mysql_storage)
+    return await queue_status(evaluation(mysql_storage))
 
 
 @router.post("/tasks", status_code=202)
@@ -514,14 +515,14 @@ async def online_failure_list(response: Response, actor: str = Depends(require_u
                               page: int = Query(1, ge=1, le=10000), size: int = Query(50, ge=1, le=50),
                               pending: bool = False, q: str = Query("", max_length=100)):
     await _workbench_access(actor, response)
-    return await online_failure_page(mysql_storage, actor, page=page, size=size, pending=pending, q=q)
+    return await online_failure_page(evaluation(mysql_storage), actor, page=page, size=size, pending=pending, q=q)
 
 @router.post("/online-failures/capture", status_code=201)
 async def online_failure_capture(body: OnlineCaptureRequest | RejectOnlineDraft, response: Response, actor: str = Depends(require_user)):
     workbench = await _workbench_access(actor, response, maintain=True, action="ONLINE_FAILURE_CAPTURE")
     if isinstance(body, RejectOnlineDraft):
         response.status_code = 200
-        return await _workbench_action(reject_online_draft(mysql_storage, body.requestId, actor))
+        return await _workbench_action(reject_online_draft(evaluation(mysql_storage), body.requestId, actor))
     return await _workbench_action(capture_online_failure(workbench, body, actor))
 
 
@@ -543,7 +544,7 @@ async def create_experiment(body: ExperimentRequest | TrafficReplayRequest, resp
 @router.get("/experiments")
 async def list_experiments(response: Response, page: int = Query(1, ge=1), actor: str = Depends(require_user)):
     await _workbench_access(actor, response)
-    async with mysql_storage.cursor() as cur:
+    async with evaluation(mysql_storage).cursor() as cur:
         await cur.execute("SELECT JSON_UNQUOTE(JSON_EXTRACT(manifest_json,'$.experimentId')) AS experiment_id,MIN(created_at) AS created_at FROM evaluation_runs WHERE execution_mode='experiment' AND JSON_EXTRACT(manifest_json,'$.experimentId') IS NOT NULL AND JSON_UNQUOTE(JSON_EXTRACT(manifest_json,'$.experimentId'))<>'null' GROUP BY experiment_id ORDER BY created_at DESC LIMIT 20 OFFSET %s", ((page - 1) * 20,))
         rows = list(await cur.fetchall())
     return {"items": rows, "page": page}
@@ -552,7 +553,7 @@ async def list_experiments(response: Response, page: int = Query(1, ge=1), actor
 @router.get("/experiments/{experiment_id}")
 async def experiment_detail(experiment_id: str, response: Response, actor: str = Depends(require_user)):
     workbench = await _workbench_access(actor, response)
-    async with mysql_storage.cursor() as cur:
+    async with evaluation(mysql_storage).cursor() as cur:
         await cur.execute("SELECT run_id FROM evaluation_runs WHERE JSON_UNQUOTE(JSON_EXTRACT(manifest_json,'$.experimentId'))=%s AND execution_mode='experiment'", (experiment_id,))
         rows = list(await cur.fetchall())
     if len(rows) != 2:
@@ -581,7 +582,7 @@ async def list_failures(response: Response, page: int = Query(1, ge=1), size: in
 async def failure_detail(failure_id: str, response: Response, actor: str = Depends(require_user)):
     workbench = await _workbench_access(actor, response)
     row, snapshot = await _workbench_action(workbench.failure(failure_id))
-    async with mysql_storage.cursor() as cur:
+    async with evaluation(mysql_storage).cursor() as cur:
         await cur.execute("SELECT run_id,created_at FROM evaluation_failure_replays WHERE failure_id=%s ORDER BY replay_id DESC LIMIT 100", (failure_id,))
         history = list(await cur.fetchall())
     return {"failureId": failure_id, "title": row["title"], "snapshot": snapshot, "replays": history}
@@ -591,20 +592,20 @@ async def failure_detail(failure_id: str, response: Response, actor: str = Depen
 async def read_triage(failure_id:str,response:Response,actor:str=Depends(require_user)):
     wb=await _workbench_access(actor,response)
     await _workbench_action(wb.failure(failure_id))
-    return await annotation(mysql_storage,'failure:'+failure_id)
+    return await annotation(evaluation(mysql_storage),'failure:'+failure_id)
 
 @router.put('/failures/{failure_id}/triage')
 async def update_triage(failure_id:str,body:TriageUpdate,response:Response,actor:str=Depends(require_user)):
     wb=await _workbench_access(actor,response,maintain=True,action='FAILURE_TRIAGE')
     await _workbench_action(wb.failure(failure_id))
-    return await _workbench_action(save_annotation(mysql_storage,'failure:'+failure_id,body,actor))
+    return await _workbench_action(save_annotation(evaluation(mysql_storage),'failure:'+failure_id,body,actor))
 
 @router.put('/runs/{run_id}/cases/{scenario_id}/{repetition}/review')
 async def update_review(run_id:str,scenario_id:str,repetition:int,body:ReviewUpdate,response:Response,actor:str=Depends(require_user)):
     wb=await _workbench_access(actor,response,maintain=True,action='CASE_REVIEW')
     report=await wb.repository.get_report(run_id)
     if not report or not any(c['scenarioId']==scenario_id and c.get('repetition',1)==repetition for c in report['cases']):raise _error(404,'案例不存在')
-    return await _workbench_action(save_annotation(mysql_storage,f'review:{run_id}:{scenario_id}:{repetition}',body,actor))
+    return await _workbench_action(save_annotation(evaluation(mysql_storage),f'review:{run_id}:{scenario_id}:{repetition}',body,actor))
 
 
 @router.post("/failures/{failure_id}/replay", status_code=202)

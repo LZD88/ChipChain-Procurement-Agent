@@ -26,8 +26,13 @@ async def register_context_candidate(service: PromptReleaseService, actor: str) 
 
 
 async def run(args):
+    from contextlib import AsyncExitStack
+    from agent.evaluation.storage import bind_evaluation, settings_for
     await mysql_storage.initialize()
+    connections = AsyncExitStack()
     try:
+        if args.command != "register-context-candidate":
+            await connections.enter_async_context(bind_evaluation(mysql_storage, settings_for("release"), 2))
         if not await mysql_storage.has_capability(args.actor, PROMPT_MAINTAIN):
             raise ValueError("operator requires prompt:maintain")
         service = PromptReleaseService(mysql_storage)
@@ -40,6 +45,7 @@ async def run(args):
         print(json.dumps(result, ensure_ascii=False, default=str, indent=2))
         return 0 if result.get("passed", True) else 2
     finally:
+        await connections.aclose()
         await mysql_storage.close()
 
 

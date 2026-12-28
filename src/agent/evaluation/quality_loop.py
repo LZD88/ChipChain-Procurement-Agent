@@ -1,11 +1,13 @@
 """Reviewed feedback and suite governance; never changes original execution evidence."""
 import json
+from aiomysql import IntegrityError
 from typing import Literal
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository
 from agent.evaluation.online_failures import redact_question
+from agent.data_domains import evaluation
 
 DDL = {
     'answer_feedback': '''CREATE TABLE IF NOT EXISTS answer_feedback (
@@ -63,8 +65,9 @@ def decode(value):
     return json.loads(value) if isinstance(value, str) else value
 
 
-async def audit(cur, actor, action, resource, metadata):
-    await cur.execute('''INSERT INTO evaluation_audit_events
+async def audit(cur, actor, action, resource, metadata, *, feedback_store=None):
+    table = "feedback_audit_events" if getattr(feedback_store, "online_only", False) else "evaluation_audit_events"
+    await cur.execute(f'''INSERT INTO {table}
       (actor_user_id,action,resource_type,resource_id,outcome,metadata_json,created_at)
       VALUES(%s,%s,'QUALITY_LOOP',%s,'SUCCESS',%s,UTC_TIMESTAMP(6))''',
       (actor, action, resource, json.dumps(metadata, ensure_ascii=False)))
@@ -95,7 +98,7 @@ async def submit_feedback(storage, body, actor):
         await cur.execute('SELECT * FROM answer_feedback WHERE request_id=%s AND owner_user_id=%s', (request_id, actor))
         row = await cur.fetchone()
         if inserted:
-            await audit(cur,actor,'FEEDBACK_CREATE',row['feedback_id'],{'requestId':request_id,'quoteProvenance':'user-submitted-redacted'})
+            await audit(cur,actor,'FEEDBACK_CREATE',row['feedback_id'],{'requestId':request_id,'quoteProvenance':'user-submitted-redacted'},feedback_store=storage)
     return {**feedback_view(row),'quoteProvenance':'user-submitted-redacted'}
 
 
@@ -121,22 +124,20 @@ async def review_feedback(storage, feedback_id, body, actor):
         await cur.execute('''UPDATE answer_feedback SET state=%s,review_note=%s,reviewed_by=%s,revision=revision+1
           WHERE feedback_id=%s AND revision=%s''',(body.state,redact_question(body.note),actor,feedback_id,body.revision))
         if cur.rowcount!=1:raise EvaluationConflictError('反馈已更新，请刷新后再审核')
-        await audit(cur,actor,'FEEDBACK_REVIEW',feedback_id,{'state':body.state,'revision':body.revision+1})
+        await audit(cur,actor,'FEEDBACK_REVIEW',feedback_id,{'state':body.state,'revision':body.revision+1},feedback_store=storage)
         await cur.execute('SELECT * FROM answer_feedback WHERE feedback_id=%s',(feedback_id,))
         return feedback_view(await cur.fetchone())
 
 
 async def import_feedback(storage, feedback_id, body, actor):
     from agent.evaluation.workbench import Workbench, TaskRequest, Variant, CaptureRequest, real_suite
-    wb=Workbench(storage)
+    offline = evaluation(storage)
+    wb=Workbench(offline)
     async with storage.cursor() as cur:
         await cur.execute('SELECT * FROM answer_feedback WHERE feedback_id=%s',(feedback_id,));row=await cur.fetchone()
     if not row or row['state']!='APPROVED':raise ValueError('仅已审核通过的反馈可以导入回归')
     if row['failure_id']:return {'failureId':row['failure_id'],'sourceRunId':row['source_run_id']}
-    await ensure_executable(storage,'agent-real',1)
-    if row['source_run_id']:
-        prior=await wb.repository.get_report(row['source_run_id'])
-        if prior['cases'][0]['scenarioId']!=body.scenarioId:raise EvaluationConflictError('反馈已按另一模板导入，请刷新后继续原回归')
+    await ensure_executable(offline,'agent-real',1)
     template=next((s for s in real_suite(actor).scenarios if s.id==body.scenarioId),None)
     if not template:raise ValueError('请选择已有审核模板；不会执行用户提供的代码或断言')
     template=template.model_copy(update={'fixture':{**template.fixture,'question':row['question']}})
@@ -146,26 +147,36 @@ async def import_feedback(storage, feedback_id, body, actor):
     async with storage.cursor(transaction=True) as cur:
         await cur.execute('SELECT * FROM answer_feedback WHERE feedback_id=%s FOR UPDATE',(feedback_id,));current=await cur.fetchone()
         if current['state']!='APPROVED':raise EvaluationConflictError('审核状态已变化，请刷新')
-        run_id=current['source_run_id'] or str(uuid4())
-        if current['source_run_id']:
-            await cur.execute('SELECT scenario_id FROM evaluation_cases WHERE run_id=%s LIMIT 1',(run_id,))
-            if (await cur.fetchone())['scenario_id']!=body.scenarioId:raise EvaluationConflictError('反馈已按另一模板导入')
-        if not current['source_run_id']:
-            provenance={'provenance':'reviewed-user-feedback','sourceRequestId':row['request_id'],
-              'feedbackId':feedback_id,'incomplete':True,'reason':'human_reported_quality_issue',
-              'quoteProvenance':'user-submitted-redacted'}
-            await cur.execute('''INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,
-              manifest_json,result_json,created_at,finished_at) VALUES(%s,%s,1,%s,'experiment','FAILED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))''',
+        # Reserve the identifier before crossing databases. Retries repair a lost reply
+        # without letting another reviewer change an already approved source.
+        run_id = current["source_run_id"] or str(uuid4())
+        if not current["source_run_id"]:
+            await cur.execute("UPDATE answer_feedback SET source_run_id=%s, revision=revision+1 WHERE feedback_id=%s",
+                              (run_id, feedback_id))
+    async with offline.cursor(transaction=True) as cur:
+        provenance = {"provenance": "reviewed-user-feedback", "sourceRequestId": row["request_id"],
+                      "feedbackId": feedback_id, "incomplete": True, "reason": "human_reported_quality_issue",
+                      "quoteProvenance": "user-submitted-redacted"}
+        try:
+            await cur.execute("""INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,
+              manifest_json,result_json,created_at,finished_at) VALUES(%s,%s,1,%s,'experiment','FAILED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))""",
               (run_id,suite.suiteId,actor,json.dumps({**manifest.model_dump(mode='json'),'manifestFingerprint':manifest.fingerprint()}),json.dumps(provenance)))
-            await cur.execute('''INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,created_at,finished_at)
-              VALUES(%s,%s,1,'FAILED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))''',
+        except IntegrityError as exc:
+            if exc.args[0] != 1062:
+                raise
+            await cur.execute("SELECT scenario_id FROM evaluation_cases WHERE run_id=%s LIMIT 1 FOR SHARE", (run_id,))
+            case = await cur.fetchone()
+            if not case or case["scenario_id"] != body.scenarioId:
+                raise EvaluationConflictError("反馈已按另一模板导入") from exc
+        else:
+            await cur.execute("""INSERT INTO evaluation_cases(run_id,scenario_id,repetition,status,input_json,output_json,created_at,finished_at)
+              VALUES(%s,%s,1,'FAILED',%s,%s,UTC_TIMESTAMP(6),UTC_TIMESTAMP(6))""",
               (run_id,template.id,json.dumps({'fixture':template.fixture},ensure_ascii=False),json.dumps({**provenance,'reportedAnswer':row['answer'],'replayUsesIsolatedFixtures':True},ensure_ascii=False)))
-            await cur.execute('UPDATE answer_feedback SET source_run_id=%s,revision=revision+1 WHERE feedback_id=%s',(run_id,feedback_id))
     # Existing capture is unique on source run/scenario/repetition; interrupted imports safely resume.
     captured=await wb.capture(CaptureRequest(runId=run_id,scenarioId=template.id,title=redact_question(body.title)),actor)
     async with storage.cursor(transaction=True) as cur:
         await cur.execute('UPDATE answer_feedback SET failure_id=%s WHERE feedback_id=%s AND failure_id IS NULL',(captured['failureId'],feedback_id))
-        if cur.rowcount:await audit(cur,actor,'FEEDBACK_IMPORT',feedback_id,{'sourceRunId':run_id,'failureId':captured['failureId']})
+        if cur.rowcount:await audit(cur,actor,'FEEDBACK_IMPORT',feedback_id,{'sourceRunId':run_id,'failureId':captured['failureId']},feedback_store=storage)
     return {'failureId':captured['failureId'],'sourceRunId':run_id}
 
 

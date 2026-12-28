@@ -202,6 +202,32 @@ def run_backend(launch_id):
     )
 
 
+def run_evaluation_api(launch_id):
+    """Start an independent local API after schema initialization. Its failure cannot stop chat."""
+    port = int(os.getenv("EVALUATION_API_PORT", "8091"))
+    if not 1 <= port <= 65535 or port in (BACKEND_PORT, FRONTEND_PORT):
+        raise ValueError("EVALUATION_API_PORT must be a separate port from 1 to 65535")
+    # Provider keys and worker credentials have no place in the HTTP process.
+    allowed = {
+        "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "TMPDIR", "USERPROFILE",
+        "USERNAME", "USER", "HOME", "LANG", "LC_ALL", "TZ", "PYTHONUTF8", "PYTHONDONTWRITEBYTECODE",
+        "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_CONNECT_TIMEOUT",
+        "EVALUATION_SOURCE_USER", "EVALUATION_SOURCE_PASSWORD",
+        "EVALUATION_DB_HOST", "EVALUATION_DB_PORT", "EVALUATION_DB_NAME",
+        "EVALUATION_API_DB_USER", "EVALUATION_API_DB_PASSWORD", "EVALUATION_API_POOL_SIZE",
+        "MODEL_PRICES_JSON", "EVALUATION_PRICE_CURRENCY",
+    }
+    env = {key: value for key, value in os.environ.items()
+           if key in allowed or (key.startswith("EVALUATION_PRICE_") and key.endswith("_PER_1K"))}
+    env.update(PYTHONPATH=str(PROJECT_ROOT / "src"), PYTHONUNBUFFERED="1", PYTHON_DOTENV_DISABLED="1")
+    env[LAUNCH_ENV] = launch_id
+    print(f"[Evaluation] Starting independent API at http://127.0.0.1:{port}")
+    return _start_process(
+        "Evaluation", [sys.executable, "-m", "uvicorn", "api_view.evaluation_main:app",
+                       "--host", "127.0.0.1", "--port", str(port)], PROJECT_ROOT, env,
+    )
+
+
 def _check_running(name, proc):
     code = proc.poll()
     if code is not None:
@@ -320,6 +346,7 @@ def stop_process(proc, grace=10):
 def main():
     print("[System] Starting DeepAgent services...")
     backend_proc = None
+    evaluation_proc = None
     frontend_proc = None
     previous_handlers = {}
 
@@ -346,6 +373,11 @@ def main():
         launch_id = uuid.uuid4().hex
         backend_proc = run_backend(launch_id)
         check_backend_ready(backend_proc, launch_id)
+        if os.getenv("START_EVALUATION_API", "true").lower() in {"1", "true", "yes"}:
+            try:
+                evaluation_proc = run_evaluation_api(launch_id)
+            except (OSError, ValueError) as exc:
+                print(f"[Evaluation] API startup failed ({type(exc).__name__}). Chat remains available.")
         frontend_proc = run_frontend(launch_id)
         _wait_for_service(
             "Frontend", frontend_proc, f"http://127.0.0.1:{FRONTEND_PORT}/",
@@ -359,6 +391,9 @@ def main():
         while True:
             _check_running("Backend", backend_proc)
             _check_running("Frontend", frontend_proc)
+            if evaluation_proc is not None and evaluation_proc.poll() is not None:
+                print("[Evaluation] API stopped. Chat remains available. Check the evaluation service log.")
+                evaluation_proc = None
             time.sleep(0.5)
     except KeyboardInterrupt:
         return 130
@@ -369,7 +404,7 @@ def main():
         # 清理期间忽略重复的 Ctrl+C，避免再次打断而留下子进程。
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
-        processes = [proc for proc in (frontend_proc, backend_proc) if proc is not None]
+        processes = [proc for proc in (frontend_proc, evaluation_proc, backend_proc) if proc is not None]
         if processes:
             print("\n[System] Stopping services...")
             failures = []

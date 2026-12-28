@@ -3,12 +3,14 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from api_view.auth import require_same_origin_request, require_user
 from agent.mysql_storage import mysql_storage
+from agent.data_domains import evaluation
 from agent.authorization import require_evaluation_maintain, require_evaluation_view
 from agent.evaluation.repository import EvaluationConflictError, EvaluationRepository
 from agent.evaluation.triage import reviews_for_run
 from agent.evaluation import quality_loop as service
 
-router=APIRouter(dependencies=[Depends(require_same_origin_request)])
+router = APIRouter(dependencies=[Depends(require_same_origin_request)])
+evaluation_router = APIRouter(dependencies=[Depends(require_same_origin_request)])
 
 
 def no_store(response):
@@ -64,49 +66,49 @@ async def evidence(request_id:UUID,response:Response,actor:str=Depends(require_u
       'limitation':'仅关联已有证据；订单最终状态在 ERP 按其权限查看。诊断最长保留7天，反馈独立保留。'}
 
 
-@router.get('/evaluations/feedback')
+@evaluation_router.get('/evaluations/feedback')
 async def list_feedback(response:Response,page:int=Query(1,ge=1),size:int=Query(20,ge=1,le=100),actor:str=Depends(require_user)):
     await access(actor,response)
     maintain=await require_evaluation_maintain(mysql_storage,actor)
     return {**await service.feedback_list(mysql_storage,actor,maintain=maintain,page=page,size=size),'canMaintain':maintain}
 
 
-@router.put('/evaluations/feedback/{feedback_id}/review')
+@evaluation_router.put('/evaluations/feedback/{feedback_id}/review')
 async def review(feedback_id:UUID,body:service.FeedbackReview,response:Response,actor:str=Depends(require_user)):
     await access(actor,response,True)
     return await action(service.review_feedback(mysql_storage,str(feedback_id),body,actor))
 
 
-@router.post('/evaluations/feedback/{feedback_id}/import')
+@evaluation_router.post('/evaluations/feedback/{feedback_id}/import')
 async def import_reviewed(feedback_id:UUID,body:service.FeedbackImport,response:Response,actor:str=Depends(require_user)):
     await access(actor,response,True)
     return await action(service.import_feedback(mysql_storage,str(feedback_id),body,actor))
 
 
-@router.get('/evaluations/governance')
+@evaluation_router.get('/evaluations/governance')
 async def list_governance(response:Response,actor:str=Depends(require_user)):
     from agent.evaluation.workbench import Workbench
     await access(actor,response)
-    catalog=await Workbench(mysql_storage).catalog()
+    catalog=await Workbench(evaluation(mysql_storage)).catalog()
     items=[]
     for suite in catalog['suites']:
-        items.append({**suite,**await service.governance(mysql_storage,suite['suiteId'],suite['version'])})
+        items.append({**suite,**await service.governance(evaluation(mysql_storage),suite['suiteId'],suite['version'])})
     return {'items':items,'canMaintain':await require_evaluation_maintain(mysql_storage,actor)}
 
 
-@router.put('/evaluations/governance/{suite_id}/{version}')
+@evaluation_router.put('/evaluations/governance/{suite_id}/{version}')
 async def update_suite(suite_id:str,version:int,body:service.GovernanceUpdate,response:Response,actor:str=Depends(require_user)):
     await access(actor,response,True)
-    return await action(service.update_governance(mysql_storage,suite_id,version,body,actor))
+    return await action(service.update_governance(evaluation(mysql_storage),suite_id,version,body,actor))
 
 
-@router.get('/evaluations/calibration')
+@evaluation_router.get('/evaluations/calibration')
 async def calibration(response:Response,run_id:UUID|None=None,actor:str=Depends(require_user)):
     await access(actor,response)
-    repo=EvaluationRepository(mysql_storage)
+    repo=EvaluationRepository(evaluation(mysql_storage))
     ids=[str(run_id)] if run_id else [r['run_id'] for r in await repo.list_runs(size=30)]
     reports=[]
     for run in ids:
         report=await repo.get_report(run)
-        if report:reports.append({**report,'reviews':await reviews_for_run(mysql_storage,run)})
+        if report:reports.append({**report,'reviews':await reviews_for_run(evaluation(mysql_storage),run)})
     return {**service.calibration_rows(reports),'runLimit':30,'runCount':len(reports)}

@@ -14,7 +14,6 @@ ONLINE_DDL = {"evaluation_online_failures": """CREATE TABLE IF NOT EXISTS evalua
     thread_id VARCHAR(150) NOT NULL, snapshot_json JSON NOT NULL,
     source_run_id CHAR(36) NULL, created_at DATETIME(6) NOT NULL,
     INDEX idx_online_failure_owner (owner_user_id,created_at),
-    FOREIGN KEY (owner_user_id) REFERENCES app_users(username),
     FOREIGN KEY (source_run_id) REFERENCES evaluation_runs(run_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"""}
 
@@ -57,9 +56,34 @@ async def record_online_failure(storage, *, request_id, owner, thread_id, questi
     snapshot = {"question": safe_question, "draft": suggested_draft(safe_question, route),
                 "route": route, "promptVersion": prompt_version,
                 "traceId": trace_id, "failureKind": "online-request-failure"}
+    table = inbox_table(storage)
     async with storage.cursor(transaction=True) as cur:
-        await cur.execute("INSERT IGNORE INTO evaluation_online_failures(request_id,owner_user_id,thread_id,snapshot_json,created_at) VALUES(%s,%s,%s,%s,UTC_TIMESTAMP(6))",
+        await cur.execute(f"INSERT IGNORE INTO {table}(request_id,owner_user_id,thread_id,snapshot_json,created_at) VALUES(%s,%s,%s,%s,UTC_TIMESTAMP(6))",
             (request_id, owner, thread_id, json.dumps(snapshot, ensure_ascii=False)))
+
+
+def inbox_table(storage):
+    return "online_failure_inbox" if getattr(storage, "online_only", False) else "evaluation_online_failures"
+
+
+async def deliver_inbox(db, limit: int = 100) -> int:
+    """Commit the redacted snapshots before acknowledgement. Re-delivery preserves review state."""
+    async with db.source.cursor() as cur:
+        await cur.execute("""SELECT request_id,owner_user_id,thread_id,snapshot_json,created_at
+            FROM online_failure_inbox WHERE created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
+            ORDER BY created_at,request_id LIMIT %s""", (limit,))
+        rows = await cur.fetchall()
+    if not rows:
+        return 0
+    async with db.cursor(transaction=True) as cur:
+        await cur.executemany("""INSERT INTO evaluation_online_failures
+            (request_id,owner_user_id,thread_id,snapshot_json,created_at)
+            VALUES (%s,%s,%s,%s,%s) ON DUPLICATE KEY UPDATE request_id=request_id""",
+            [(r["request_id"], r["owner_user_id"], r["thread_id"], r["snapshot_json"], r["created_at"]) for r in rows])
+    async with db.source.cursor(transaction=True) as cur:
+        await cur.execute("DELETE FROM online_failure_inbox WHERE request_id IN %s",
+                          (tuple(r["request_id"] for r in rows),))
+    return len(rows)
 
 
 async def list_online_failures(storage, actor, *, page=1, size=50, pending=False, q=""):
@@ -68,6 +92,8 @@ async def list_online_failures(storage, actor, *, page=1, size=50, pending=False
 
 
 async def online_failure_page(storage, actor, *, page=1, size=50, pending=False, q=""):
+    if hasattr(storage, "source"):
+        await deliver_inbox(storage)
     # Filter before pagination, including interrupted imports that have no captured failure yet.
     where = "o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY"
     args = [actor]
@@ -115,15 +141,15 @@ async def purge_expired_drafts(storage, *, retention_days, limit):
     # Do not lock the full inbox when looking for expired entries. Only the temporary
     # source rows are removed, never captured regression cases, runs or audit records.
     async with storage.cursor(transaction=True) as cur:
-        await cur.execute("""
-            SELECT request_id FROM evaluation_online_failures
+        await cur.execute(f"""
+            SELECT request_id FROM {inbox_table(storage)}
             WHERE created_at<=UTC_TIMESTAMP()-INTERVAL %s DAY ORDER BY created_at,request_id LIMIT %s
         """, (retention_days, limit))
         ids = tuple(r["request_id"] for r in await cur.fetchall())
         if not ids:
             return 0
-        await cur.execute("""
-            DELETE FROM evaluation_online_failures
+        await cur.execute(f"""
+            DELETE FROM {inbox_table(storage)}
             WHERE request_id IN %s AND created_at<=UTC_TIMESTAMP()-INTERVAL %s DAY
         """, (ids, retention_days))
         return cur.rowcount

@@ -2,6 +2,7 @@
 from datetime import timedelta
 from uuid import uuid4
 
+from agent.data_domains import evaluation
 from agent.evaluation.manifest import EvaluationRunManifest
 from agent.evaluation.repository import EvaluationRepository, EvaluationConflictError
 from agent.evaluation.schemas import publish_suite, EvaluationSuite
@@ -80,7 +81,7 @@ class PromptReleaseService(PromptRepository):
         stable, candidate = await self.get_version(state["stable"]), await self.get_version(candidate_version)
         if stable.version == candidate.version:
             raise ValueError("候选版本必须与稳定版本不同")
-        evaluations = EvaluationRepository(self.storage)
+        evaluations = EvaluationRepository(evaluation(self.storage))
         suite = candidate_suite(actor)
         published = publish_suite(suite, version=1)
         try:
@@ -109,43 +110,58 @@ class PromptReleaseService(PromptRepository):
             arm: EvaluationRunManifest(**common, promptVersion=bundle.version, promptFingerprint=bundle.fingerprint)
             for arm, bundle in (("stable", stable), ("candidate", candidate))
         }
-        pair = {}
-        async with self.storage.cursor(transaction=True) as cur:
-            # Serialize creation before the first consistent read, including requests from other workers.
-            current = await self.state(cur=cur, lock=True)
+        from agent.evaluation.storage import freeze_prompt
+        db = evaluation(self.storage)
+        for snapshot in (stable, candidate):
+            await freeze_prompt(db, snapshot)
+        async with self.storage.cursor(transaction=True) as lock:
+            current = await self.state(cur=lock, lock=True)
             if current["stable"] != stable.version:
                 raise ReleaseConflict("正式版本已变化，请刷新后重新测试")
-            await cur.execute("""
-                SELECT s.run_id AS stable_id, c.run_id AS candidate_id,
-                       s.manifest_json AS stable_manifest, c.manifest_json AS candidate_manifest
-                FROM prompt_management_audit a
-                JOIN evaluation_runs s ON s.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.stableRunId'))
-                JOIN evaluation_runs c ON c.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.candidateRunId'))
-                WHERE a.action='PAIR_CREATE' AND a.outcome='SUCCESS'
-                  AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.environment')), 'local')=%s
-                  AND (s.status IN ('QUEUED','RUNNING') OR c.status IN ('QUEUED','RUNNING'))
-                ORDER BY a.id DESC
-                """, (self.environment,))
-            for existing in await cur.fetchall():
-                matches = True
-                for arm, manifest in manifests.items():
-                    saved = decode(existing[arm + "_manifest"])
-                    requested = manifest.model_dump(mode="json")
-                    if any(saved.get(k) != value for k, value in requested.items() if k != "startedAt"):
-                        matches = False
-                        break
-                if matches:
-                    return {"stableRunId": existing["stable_id"], "candidateRunId": existing["candidate_id"]}
+            if db is self.storage:
+                return await self._enqueue_pair(lock, manifests, actor, suite)
+            # Pair and de-duplication evidence commit together on the evaluation instance.
+            async with db.cursor(transaction=True) as cur:
+                pair = await self._enqueue_pair(cur, manifests, actor, suite)
+            await lock.execute("""SELECT 1 FROM prompt_management_audit WHERE action='PAIR_CREATE'
+                AND metadata_json->>'$.stableRunId'=%s LIMIT 1""", (pair["stableRunId"],))
+            if not await lock.fetchone():
+                await self.audit(actor, "PAIR_CREATE", "SUCCESS", {**pair, "environment": self.environment}, cur=lock)
+            return pair
+
+    async def _enqueue_pair(self, cur, manifests, actor, suite):
+        pair = {}
+        await cur.execute("""
+            SELECT s.run_id AS stable_id, c.run_id AS candidate_id,
+                   s.manifest_json AS stable_manifest, c.manifest_json AS candidate_manifest
+            FROM prompt_management_audit a
+            JOIN evaluation_runs s ON s.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.stableRunId'))
+            JOIN evaluation_runs c ON c.run_id=JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.candidateRunId'))
+            WHERE a.action='PAIR_CREATE' AND a.outcome='SUCCESS'
+              AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(a.metadata_json,'$.environment')), 'local')=%s
+              AND (s.status IN ('QUEUED','RUNNING') OR c.status IN ('QUEUED','RUNNING'))
+            ORDER BY a.id DESC
+            """, (self.environment,))
+        for existing in await cur.fetchall():
+            matches = True
             for arm, manifest in manifests.items():
-                run_id = str(uuid4())
-                await cur.execute("INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,manifest_json,created_at) VALUES(%s,%s,1,%s,'prompt-candidate','QUEUED',%s,UTC_TIMESTAMP(6))",
-                    (run_id, suite.suiteId, actor, canonical({**manifest.model_dump(mode="json"), "manifestFingerprint": manifest.fingerprint()})))
-                pair[arm + "RunId"] = run_id
-            await self.audit(actor, "PAIR_CREATE", "SUCCESS", {**pair, "environment": self.environment}, cur=cur)
+                saved = decode(existing[arm + "_manifest"])
+                requested = manifest.model_dump(mode="json")
+                if any(saved.get(k) != value for k, value in requested.items() if k != "startedAt"):
+                    matches = False
+                    break
+            if matches:
+                return {"stableRunId": existing["stable_id"], "candidateRunId": existing["candidate_id"]}
+        for arm, manifest in manifests.items():
+            run_id = str(uuid4())
+            await cur.execute("INSERT INTO evaluation_runs(run_id,suite_id,suite_version,requested_by,execution_mode,status,manifest_json,created_at) VALUES(%s,%s,1,%s,'prompt-candidate','QUEUED',%s,UTC_TIMESTAMP(6))",
+                (run_id, suite.suiteId, actor, canonical({**manifest.model_dump(mode="json"), "manifestFingerprint": manifest.fingerprint()})))
+            pair[arm + "RunId"] = run_id
+        await self.audit(actor, "PAIR_CREATE", "SUCCESS", {**pair, "environment": self.environment}, cur=cur)
         return pair
 
     async def gate(self, stable_run, candidate_run, actor):
-        evaluations = EvaluationRepository(self.storage)
+        evaluations = EvaluationRepository(evaluation(self.storage))
         reports = [await evaluations.get_report(i) for i in (stable_run, candidate_run)]
         if any(r is None for r in reports):
             raise ValueError("评测运行不存在")
@@ -169,7 +185,7 @@ class PromptReleaseService(PromptRepository):
         evidence = decode(gate["evidence_json"])
         if evidence["deploymentFingerprint"] != deployment_fingerprint():
             raise ReleaseConflict("部署已改变，请重新评测")
-        reports = [await EvaluationRepository(self.storage).get_report(evidence[k]) for k in ("stableRunId", "candidateRunId")]
+        reports = [await EvaluationRepository(evaluation(self.storage)).get_report(evidence[k]) for k in ("stableRunId", "candidateRunId")]
         if [digest(r) for r in reports] != evidence["reportFingerprints"]:
             raise ReleaseConflict("评测证据已改变")
         recheck = evaluate_pair(*reports, await self.get_version(state["stable"], cur=cur),

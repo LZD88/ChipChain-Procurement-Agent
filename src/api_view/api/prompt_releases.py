@@ -5,6 +5,7 @@ import aiomysql
 from agent.authorization import PROMPT_VIEW, PROMPT_MAINTAIN
 from agent.mysql_storage import mysql_storage
 from agent.evaluation.repository import EvaluationRepository
+from agent.data_domains import evaluation
 from agent.prompt_releases.bundles import bundle_diff, deployment_fingerprint
 from agent.prompt_releases.repository import ReleaseConflict, enabled
 from agent.prompt_releases.service import PromptReleaseService
@@ -154,7 +155,7 @@ async def observations(response: Response, hours: int = Query(24, ge=1, le=720),
 async def evaluation_progress(run_id: str, response: Response, actor=Depends(require_user)):
     await authorize(actor)
     response.headers["Cache-Control"] = "no-store"
-    evaluations = EvaluationRepository(mysql_storage)
+    evaluations = EvaluationRepository(evaluation(mysql_storage))
     report = await execute(evaluations.get_report(run_id))
     if not report or report["executionMode"] != "prompt-candidate":
         raise error(404, "未找到提示词测试任务")

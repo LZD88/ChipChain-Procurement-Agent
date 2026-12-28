@@ -84,7 +84,10 @@ def test_calibration_separates_rubrics_and_excludes_uncertain():
 @pytest.mark.asyncio
 async def test_api_owner_capabilities_csrf_and_evidence(prompt_db,monkeypatch):
     request=await source(prompt_db);monkeypatch.setattr(api,'mysql_storage',prompt_db)
-    app=FastAPI();app.include_router(api.router,prefix='/api');app.dependency_overrides[require_user]=lambda:'alice'
+    app = FastAPI()
+    app.include_router(api.router, prefix="/api")
+    app.include_router(api.evaluation_router, prefix="/api")
+    app.dependency_overrides[require_user] = lambda: "alice"
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),base_url='http://test') as client:
         body={'requestId':request,'question':'问题','answer':'回答','category':'unhelpful'}
         assert (await client.post('/api/feedback',json=body)).status_code==403

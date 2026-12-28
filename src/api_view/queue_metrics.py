@@ -23,8 +23,18 @@ class QueueMetrics:
             WORKERS.set(float('nan'));OLDEST.set(float('nan'));AVAILABLE.set(0)
 
     async def run(self):
+        import logging
+        from agent.evaluation.online_failures import deliver_inbox, purge_expired_drafts
         while True:
-            await self.sample();await asyncio.sleep(self.interval)
+            await self.sample()
+            if hasattr(self.storage, "source"):
+                try:
+                    async with asyncio.timeout(5):
+                        await deliver_inbox(self.storage)
+                        await purge_expired_drafts(self.storage, retention_days=30, limit=100)
+                except Exception as exc:
+                    logging.getLogger(__name__).warning("Failure inbox unavailable: %s", type(exc).__name__)
+            await asyncio.sleep(self.interval)
 
     def start(self):self.task=asyncio.create_task(self.run())
 

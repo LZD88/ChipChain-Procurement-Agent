@@ -3,6 +3,7 @@ import json
 from typing import Literal
 from pydantic import BaseModel,ConfigDict,Field,model_validator
 from agent.evidence_sanitizer import reject_secret_bearing
+from agent.data_domains import online
 from agent.evaluation.repository import EvaluationConflictError,EvaluationRepository
 
 DDL={
@@ -42,10 +43,11 @@ def annotation_data(row):
 
 async def save_annotation(storage,key,body,actor):
  data=body.model_dump(exclude={'revision'})
- async with storage.cursor(transaction=True) as cur:
-  if data.get('assignee'):
+ if data.get('assignee'):
+  async with online(storage).cursor() as cur:
    await cur.execute('SELECT username FROM app_users WHERE username=%s',(data['assignee'],))
    if not await cur.fetchone():raise ValueError('负责人账号不存在')
+ async with storage.cursor(transaction=True) as cur:
   if body.revision==0:
    await cur.execute('INSERT IGNORE INTO evaluation_annotations(resource_key,annotation_json,revision,updated_by,updated_at) VALUES(%s,%s,1,%s,UTC_TIMESTAMP(6))',(key,json.dumps(data,ensure_ascii=False),actor))
   else:

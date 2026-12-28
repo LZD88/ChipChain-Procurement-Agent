@@ -328,8 +328,7 @@ APPLICATION_DDL = {
         suite_json JSON NOT NULL,
         published_at DATETIME(6) NOT NULL,
         PRIMARY KEY (suite_id, version),
-        UNIQUE KEY uq_evaluation_suite_fingerprint (suite_id, content_fingerprint),
-        FOREIGN KEY (owner_user_id) REFERENCES app_users(username) ON DELETE RESTRICT
+        UNIQUE KEY uq_evaluation_suite_fingerprint (suite_id, content_fingerprint)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "evaluation_runs": """CREATE TABLE IF NOT EXISTS evaluation_runs (
         run_id CHAR(36) NOT NULL PRIMARY KEY,
@@ -350,8 +349,7 @@ APPLICATION_DDL = {
         finished_at DATETIME(6) NULL,
         INDEX idx_evaluation_run_queue (status, created_at),
         INDEX idx_evaluation_run_lease (status, lease_expires_at),
-        FOREIGN KEY (suite_id, suite_version) REFERENCES evaluation_suite_versions(suite_id, version),
-        FOREIGN KEY (requested_by) REFERENCES app_users(username) ON DELETE RESTRICT
+        FOREIGN KEY (suite_id, suite_version) REFERENCES evaluation_suite_versions(suite_id, version)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "evaluation_cases": """CREATE TABLE IF NOT EXISTS evaluation_cases (
         run_id CHAR(36) NOT NULL,
@@ -391,8 +389,7 @@ APPLICATION_DDL = {
         selected_at DATETIME(6) NOT NULL,
         PRIMARY KEY (suite_id, execution_mode),
         UNIQUE KEY uq_evaluation_baseline_run (run_id),
-        FOREIGN KEY (run_id) REFERENCES evaluation_runs(run_id) ON DELETE RESTRICT,
-        FOREIGN KEY (selected_by) REFERENCES app_users(username) ON DELETE RESTRICT
+        FOREIGN KEY (run_id) REFERENCES evaluation_runs(run_id) ON DELETE RESTRICT
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "evaluation_audit_events": """CREATE TABLE IF NOT EXISTS evaluation_audit_events (
         audit_id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -403,8 +400,7 @@ APPLICATION_DDL = {
         outcome VARCHAR(32) NOT NULL,
         metadata_json JSON NULL,
         created_at DATETIME(6) NOT NULL,
-        INDEX idx_evaluation_audit_resource (resource_type, resource_id, created_at),
-        FOREIGN KEY (actor_user_id) REFERENCES app_users(username) ON DELETE SET NULL
+        INDEX idx_evaluation_audit_resource (resource_type, resource_id, created_at)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
 }
 
@@ -424,12 +420,27 @@ from agent.evaluation.quality_loop import DDL as QUALITY_LOOP_DDL
 APPLICATION_DDL.update(QUALITY_LOOP_DDL)
 
 
-async def _ensure_application_tables(cur):
+ONLINE_DDL_ONLY = {name: ddl for name, ddl in APPLICATION_DDL.items() if not name.startswith("evaluation_")}
+ONLINE_DDL_ONLY["online_failure_inbox"] = """CREATE TABLE IF NOT EXISTS online_failure_inbox (
+    request_id CHAR(36) PRIMARY KEY, owner_user_id VARCHAR(32) NOT NULL, thread_id VARCHAR(150) NOT NULL,
+    snapshot_json JSON NOT NULL, created_at DATETIME(6) NOT NULL,
+    INDEX ix_failure_time(created_at,request_id),
+    FOREIGN KEY (owner_user_id) REFERENCES app_users(username)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"""
+ONLINE_DDL_ONLY["feedback_audit_events"] = APPLICATION_DDL["evaluation_audit_events"].replace(
+    "evaluation_audit_events", "feedback_audit_events"
+)
+
+
+async def _ensure_application_tables(cur, *, online_only=False):
     """Create only missing application tables in dependency-safe order."""
-    for table_name, ddl in APPLICATION_DDL.items():
+    tables = ONLINE_DDL_ONLY if online_only else APPLICATION_DDL
+    for table_name, ddl in tables.items():
         await _create_table_if_missing(cur, table_name, ddl)
     from agent.prompt_releases.ddl import ensure_immutable_versions
     await ensure_immutable_versions(cur)
+    if online_only:
+        return
     from agent.evaluation.execution_schema import ensure_execution_generations
     await ensure_execution_generations(cur)
 
@@ -473,7 +484,8 @@ def _json_default(value):
 
 
 class MySQLStorage:
-    def __init__(self, settings: MySQLSettings | None = None):
+    def __init__(self, settings: MySQLSettings | None = None, *, online_only: bool = False):
+        self.online_only = online_only
         self.settings = settings
         self.pool = None
         self._checkpointer = None
@@ -512,7 +524,7 @@ class MySQLStorage:
                 saver = CompatibleAIOMySQLSaver(self.pool)
                 await saver.setup()
                 async with self.cursor() as cur:
-                    await _ensure_application_tables(cur)
+                    await _ensure_application_tables(cur, online_only=self.online_only)
                     await self._upgrade_application_schema(cur)
                     await self._apply_bootstrap_capabilities(cur)
                 from agent.diagnostic_rollups import backfill
@@ -872,4 +884,4 @@ class MySQLStorage:
             return await cur.fetchone() is not None
 
 
-mysql_storage = MySQLStorage()
+mysql_storage = MySQLStorage(online_only=True)

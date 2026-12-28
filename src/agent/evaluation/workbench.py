@@ -20,6 +20,7 @@ from agent.evidence_sanitizer import sanitize_event, reject_secret_bearing
 from agent.prompt_releases.bundles import digest, model_config, deployment_fingerprint
 from agent.prompt_releases.candidate_suite import candidate_suite
 from agent.prompt_releases.repository import PromptRepository
+from agent.data_domains import online
 
 
 WORKBENCH_DDL = {
@@ -30,8 +31,7 @@ WORKBENCH_DDL = {
         snapshot_fingerprint CHAR(64) NOT NULL, created_by VARCHAR(32) NOT NULL,
         created_at DATETIME(6) NOT NULL,
         UNIQUE KEY uq_failure_source (source_run_id,scenario_id,repetition),
-        FOREIGN KEY (source_run_id) REFERENCES evaluation_runs(run_id),
-        FOREIGN KEY (created_by) REFERENCES app_users(username)
+        FOREIGN KEY (source_run_id) REFERENCES evaluation_runs(run_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin""",
     "evaluation_failure_replays": """CREATE TABLE IF NOT EXISTS evaluation_failure_replays (
         replay_id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
@@ -141,7 +141,7 @@ class Workbench:
     def __init__(self, storage):
         self.storage = storage
         self.repository = EvaluationRepository(storage)
-        self.prompts = PromptRepository(storage)
+        self.prompts = PromptRepository(online(storage))
 
     async def catalog(self):
         suite, _ = load_default_inputs()
@@ -227,6 +227,8 @@ class Workbench:
         from agent.policies.procurement import POLICY_VERSION
         state = await self.prompts.state()
         bundle = await self.prompts.get_version(variant.promptVersion or state["stable"])
+        from agent.evaluation.storage import freeze_prompt
+        await freeze_prompt(self.storage, bundle)
         configuration = configuration_for(variant)
         deployment = deployment_fingerprint()
         _, fixtures = load_default_inputs()
@@ -424,7 +426,7 @@ class Workbench:
         source = await self.repository.get_run(run_id)
         if source is None:
             raise RerunSourceNotFound("评测运行不存在")
-        if source["execution_mode"] == "prompt-candidate" and not await self.storage.has_capability(actor, PROMPT_MAINTAIN):
+        if source["execution_mode"] == "prompt-candidate" and not await online(self.storage).has_capability(actor, PROMPT_MAINTAIN):
             raise PermissionError("重跑提示词评测还需提示词维护权限")
         body = {"runId": run_id, "categories": sorted(set(categories or [])), "count": expected_count}
         saved = await self.cached_task(actor, "retry-failed", idempotency_key, body)

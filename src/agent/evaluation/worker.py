@@ -24,18 +24,18 @@ class WorkerSettings:
     port: int = 3306
     user: str = "chipchain_evaluation"
     password: str = field(default="", repr=False)
-    database: str = "agent_db"
+    database: str = "evaluation_db"
     poll_seconds: float = 2.0
     lease_seconds: int = 120
 
     @classmethod
     def from_env(cls):
         return cls(
-            host=os.getenv("EVALUATION_DB_HOST", os.getenv("MYSQL_HOST", "localhost")),
-            port=int(os.getenv("EVALUATION_DB_PORT", os.getenv("MYSQL_PORT", "3306"))),
+            host=os.environ.get("EVALUATION_DB_HOST", ""),
+            port=int(os.getenv("EVALUATION_DB_PORT", "3306")),
             user=os.getenv("EVALUATION_DB_USER", "chipchain_evaluation"),
             password=os.getenv("EVALUATION_DB_PASSWORD", ""),
-            database=os.getenv("EVALUATION_DB_NAME", os.getenv("MYSQL_DATABASE", "agent_db")),
+            database=os.getenv("EVALUATION_DB_NAME", "evaluation_db"),
             poll_seconds=float(os.getenv("EVALUATION_WORKER_POLL_SECONDS", "2")),
             lease_seconds=int(os.getenv("EVALUATION_WORKER_LEASE_SECONDS", "120")),
         )
@@ -43,6 +43,8 @@ class WorkerSettings:
     def validate(self):
         if not self.password:
             raise RuntimeError("EVALUATION_DB_PASSWORD is required")
+        if not self.host:
+            raise RuntimeError("EVALUATION_DB_HOST is required")
         if not 0.1 <= self.poll_seconds <= 60 or not 10 <= self.lease_seconds <= 3600:
             raise RuntimeError("invalid evaluation worker timing configuration")
 
@@ -56,10 +58,9 @@ async def create_worker_storage(settings: WorkerSettings) -> MySQLStorage:
     )
     storage = MySQLStorage()
     storage.pool = pool
-    from agent.evaluation.execution_schema import require_execution_schema
+    from agent.evaluation.storage import check_target
     try:
-        async with storage.cursor() as cur:
-            await require_execution_schema(cur)
+        await check_target(storage)
     except BaseException:
         await storage.close()
         raise
@@ -216,12 +217,19 @@ def main():
     from dotenv import dotenv_values
     from pathlib import Path
     from agent.evaluation.workflow_runner import PRODUCTION_CREDENTIAL_KEYS
-    settings = dotenv_values(Path(__file__).resolve().parents[3] / ".env", encoding="utf-8")
+    settings = {} if os.getenv("PYTHON_DOTENV_DISABLED", "").lower() in {"true", "1", "yes"} else dotenv_values(
+        Path(__file__).resolve().parents[3] / ".env", encoding="utf-8",
+    )
     for key, value in settings.items():
+        if key.startswith(("EVALUATION_API_", "EVALUATION_SOURCE_", "EVALUATION_ADMIN_", "EVALUATION_RELEASE_")):
+            continue
         if value is not None and (key.startswith(("EVALUATION_", "NACOS_", "LANGFUSE_", "LLM_GATEWAY_")) or key in {"MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL"}):
             os.environ.setdefault(key, value)
     for key in PRODUCTION_CREDENTIAL_KEYS:
         os.environ.pop(key, None)
+    for key in tuple(os.environ):
+        if key.startswith(("MYSQL_", "EVALUATION_API_", "EVALUATION_SOURCE_", "EVALUATION_ADMIN_", "EVALUATION_RELEASE_")):
+            os.environ.pop(key, None)
     asyncio.run(run_worker())
 
 
