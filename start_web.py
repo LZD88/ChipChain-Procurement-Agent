@@ -1,5 +1,6 @@
 """启动前后端，校验本次实例就绪，并在退出时回收整个进程组。"""
 
+import argparse
 import errno
 import json
 import os
@@ -183,16 +184,35 @@ def _start_process(name, command, cwd, env):
     return proc
 
 
+def select_profile(profile, env):
+    if profile not in {"daily", "evaluation", "full"}:
+        raise ValueError("Unknown launch profile")
+    env["CHIP_STACK_PROFILE"] = profile
+    # The configured model and MCP gateways remain mandatory in every profile.
+    if profile != "full":
+        env.update(LANGFUSE_ENABLED="false", OTEL_EXPORTER_OTLP_ENDPOINT="")
+    if profile == "daily":
+        env.update(START_EVALUATION_API="false", START_RELEASE_API="false", START_EVALUATION_WORKER="false")
+    else:
+        env.setdefault("START_EVALUATION_API", "true")
+        env.setdefault("START_RELEASE_API", "true")
+    return {name: env.get(flag, "false").lower() in {"1", "true", "yes"}
+            for name, flag in (("Evaluation", "START_EVALUATION_API"), ("Release", "START_RELEASE_API"),
+                               ("Worker", "START_EVALUATION_WORKER"))}
+
+
 def _service_env(launch_id):
     env = os.environ.copy()
     env[LAUNCH_ENV] = launch_id
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHON_DOTENV_DISABLED"] = "1"
     return env
 
 
 def run_backend(launch_id):
     print(f"[Backend] Starting FastAPI at http://127.0.0.1:{BACKEND_PORT}")
-    env = _service_env(launch_id)
+    env = {k: v for k, v in _service_env(launch_id).items()
+           if not k.startswith(("EVALUATION_", "RELEASE_SOURCE_")) and k != "LLM_GATEWAY_EVALUATION_KEY"}
     env["PYTHONPATH"] = str(PROJECT_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
     return _start_process(
         "Backend",
@@ -200,6 +220,13 @@ def run_backend(launch_id):
          "--host", "0.0.0.0", "--port", str(BACKEND_PORT)],
         PROJECT_ROOT, env,
     )
+
+
+PUBLIC_RUNTIME = {
+    "LOCALAPPDATA", "DEEPSEEK_BASE_URL", "LLM_GATEWAY_ENABLED", "LLM_GATEWAY_BASE_URL",
+    "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL", "NACOS_ENABLED", "NACOS_ALLOWED_MODELS",
+    "MODEL_PRICES_JSON",
+}
 
 
 def run_evaluation_api(launch_id):
@@ -215,7 +242,7 @@ def run_evaluation_api(launch_id):
         "EVALUATION_SOURCE_USER", "EVALUATION_SOURCE_PASSWORD",
         "EVALUATION_DB_HOST", "EVALUATION_DB_PORT", "EVALUATION_DB_NAME",
         "EVALUATION_API_DB_USER", "EVALUATION_API_DB_PASSWORD", "EVALUATION_API_POOL_SIZE",
-        "MODEL_PRICES_JSON", "EVALUATION_PRICE_CURRENCY",
+        *PUBLIC_RUNTIME, "EVALUATION_PRICE_CURRENCY",
     }
     env = {key: value for key, value in os.environ.items()
            if key in allowed or (key.startswith("EVALUATION_PRICE_") and key.endswith("_PER_1K"))}
@@ -238,15 +265,29 @@ def run_release_api(launch_id):
         "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_CONNECT_TIMEOUT",
         "RELEASE_SOURCE_USER", "RELEASE_SOURCE_PASSWORD", "AGENT_PROMPT_RELEASES_ENABLED",
         "EVALUATION_DB_HOST", "EVALUATION_DB_PORT", "EVALUATION_DB_NAME",
-        "EVALUATION_RELEASE_DB_USER", "EVALUATION_RELEASE_DB_PASSWORD", "MODEL_PRICES_JSON",
-        "DEEPSEEK_BASE_URL", "LLM_GATEWAY_ENABLED", "LLM_GATEWAY_BASE_URL",
-        "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL", "NACOS_ENABLED", "NACOS_ALLOWED_MODELS",
+        "EVALUATION_RELEASE_DB_USER", "EVALUATION_RELEASE_DB_PASSWORD", *PUBLIC_RUNTIME,
     }
     env = {k: v for k, v in os.environ.items() if k in allowed or k.startswith("PROMPT_CANARY_GUARD_")}
     env.update(PYTHONPATH=str(PROJECT_ROOT / "src"), PYTHONUNBUFFERED="1", PYTHON_DOTENV_DISABLED="1")
     env[LAUNCH_ENV] = launch_id
     return _start_process("Release", [sys.executable, "-m", "uvicorn", "api_view.release_main:app",
                                       "--host", "127.0.0.1", "--port", str(port)], PROJECT_ROOT, env)
+
+
+def run_evaluation_worker(launch_id):
+    allowed = {
+        "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "TMPDIR", "USERPROFILE",
+        "USERNAME", "USER", "HOME", "LOCALAPPDATA", "LANG", "LC_ALL", "TZ", "PYTHONUTF8",
+        "LLM_GATEWAY_EVALUATION_KEY", *PUBLIC_RUNTIME,
+    }
+    env = {k: v for k, v in _service_env(launch_id).items()
+           if k in allowed or k.startswith(("EVALUATION_DB_", "EVALUATION_WORKER_", "EVALUATION_PRICE_"))}
+    env.update(PYTHONPATH=str(PROJECT_ROOT / "src"), PYTHONUNBUFFERED="1", PYTHON_DOTENV_DISABLED="1")
+    env[LAUNCH_ENV] = launch_id
+    if env.get("LLM_GATEWAY_ENABLED", "false").lower() not in {"1", "true", "yes"}:
+        env.pop("LLM_GATEWAY_EVALUATION_KEY", None)
+        env["EVALUATION_MODEL_API_KEY"] = os.getenv("EVALUATION_MODEL_API_KEY", "")
+    return _start_process("Worker", [sys.executable, "-m", "agent.evaluation.worker"], PROJECT_ROOT, env)
 
 
 def _check_running(name, proc):
@@ -312,7 +353,10 @@ def run_frontend(launch_id):
     if npm is None:
         raise StartupError("npm was not found. Install Node.js and add npm to PATH.")
     frontend_dir = PROJECT_ROOT / "frontend"
-    env = _service_env(launch_id)
+    env = {k: v for k, v in _service_env(launch_id).items()
+           if k in {"EVALUATION_API_URL", "EVALUATION_API_PORT"}
+           or (not k.startswith(("MYSQL_", "EVALUATION_", "RELEASE_SOURCE_", "DEEPSEEK_", "LLM_GATEWAY_"))
+               and not k.endswith(("_PASSWORD", "_API_KEY", "_TOKEN", "_SECRET", "_SECRET_KEY")))}
     if not (frontend_dir / "node_modules").is_dir():
         print("[Frontend] Installing dependencies...")
         install = _start_process("Frontend", [npm, "install"], frontend_dir, env)
@@ -365,10 +409,21 @@ def stop_process(proc, grace=10):
 
 
 def main():
-    print("[System] Starting DeepAgent services...")
+    parser = argparse.ArgumentParser(description="Start the local procurement services")
+    parser.add_argument("--profile", choices=["daily", "evaluation", "full"],
+                        default=os.getenv("CHIP_STACK_PROFILE", "daily"))
+    parser.add_argument("--plan", action="store_true")
+    args = parser.parse_args()
+    enabled = select_profile(args.profile, os.environ)
+    if args.plan:
+        print(json.dumps({"profile": args.profile, "services": ["Backend", "Frontend"] +
+                          [k for k, v in enabled.items() if v]}))
+        return 0
+    print(f"[System] Starting DeepAgent services ({args.profile})...")
     backend_proc = None
     evaluation_proc = None
     release_proc = None
+    worker_proc = None
     frontend_proc = None
     previous_handlers = {}
 
@@ -395,16 +450,21 @@ def main():
         launch_id = uuid.uuid4().hex
         backend_proc = run_backend(launch_id)
         check_backend_ready(backend_proc, launch_id)
-        if os.getenv("START_EVALUATION_API", "true").lower() in {"1", "true", "yes"}:
+        if enabled["Evaluation"]:
             try:
                 evaluation_proc = run_evaluation_api(launch_id)
             except (OSError, ValueError) as exc:
                 print(f"[Evaluation] API startup failed ({type(exc).__name__}). Chat remains available.")
-        if os.getenv("START_RELEASE_API", "true").lower() in {"1", "true", "yes"}:
+        if enabled["Release"]:
             try:
                 release_proc = run_release_api(launch_id)
             except (OSError, ValueError) as exc:
                 print(f"[Release] API startup failed ({type(exc).__name__}). Chat remains available.")
+        if enabled["Worker"]:
+            try:
+                worker_proc = run_evaluation_worker(launch_id)
+            except OSError as exc:
+                print(f"[Worker] Startup failed ({type(exc).__name__}). Chat remains available.")
         frontend_proc = run_frontend(launch_id)
         _wait_for_service(
             "Frontend", frontend_proc, f"http://127.0.0.1:{FRONTEND_PORT}/",
@@ -418,6 +478,9 @@ def main():
         while True:
             _check_running("Backend", backend_proc)
             _check_running("Frontend", frontend_proc)
+            if worker_proc is not None and worker_proc.poll() is not None:
+                print("[Worker] Stopped. Chat remains available. Check evaluation worker settings.")
+                worker_proc = None
             if release_proc is not None and release_proc.poll() is not None:
                 print("[Release] API stopped. Chat remains available. Check the release service log.")
                 release_proc = None
@@ -434,7 +497,7 @@ def main():
         # 清理期间忽略重复的 Ctrl+C，避免再次打断而留下子进程。
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
-        processes = [proc for proc in (frontend_proc, release_proc, evaluation_proc, backend_proc) if proc is not None]
+        processes = [proc for proc in (frontend_proc, worker_proc, release_proc, evaluation_proc, backend_proc) if proc is not None]
         if processes:
             print("\n[System] Stopping services...")
             failures = []

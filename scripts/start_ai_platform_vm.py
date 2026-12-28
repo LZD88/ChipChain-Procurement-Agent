@@ -25,6 +25,12 @@ def main():
     model_gateway = os.getenv("LLM_GATEWAY_ENABLED", "false").lower() == "true"
     mcp_gateway = os.getenv("MCP_GATEWAY_ENABLED", "false").lower() == "true"
     gateway_enabled = model_gateway or mcp_gateway
+    profile = os.getenv("CHIP_STACK_PROFILE", "daily")
+    if profile not in {"daily", "evaluation", "full"}:
+        raise ValueError("Invalid CHIP_STACK_PROFILE")
+    nacos_only = profile != "full"
+    if nacos_only and os.getenv("NACOS_ENABLED", "false").lower() not in {"true", "1", "yes"}:
+        platform_enabled = False
     if not platform_enabled and not gateway_enabled:
         print("AI platform VM startup disabled")
         return 0
@@ -42,6 +48,8 @@ def main():
     for stack in stacks:
         remote = f"cd {stack} && docker compose -f compose.vm.yml "
         remote += "ps" if args.status else "up -d --pull never --wait --wait-timeout 120"
+        if stack.endswith("chipchain-ai-platform") and nacos_only:
+            remote += " nacos"
         result = subprocess.run([*command, remote], timeout=140)
         if result.returncode:
             return result.returncode

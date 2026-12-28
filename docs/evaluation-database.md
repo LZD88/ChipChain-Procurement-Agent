@@ -8,6 +8,7 @@
 - 在线库管理员在初始化会话表后单独运行一次 `python -m agent.schema_init`，仅这一次设置 `EVALUATION_PROVISION_SOURCE=1` 以及 `EVALUATION_SOURCE_USER`、`EVALUATION_SOURCE_PASSWORD`、`RELEASE_SOURCE_USER`、`RELEASE_SOURCE_PASSWORD`。评测的在线账号只能读取会话、授权、回放原文和提示词，更新审核字段、写审核记录和确认已送达的脱敏草稿。
 - 对空评测库运行 `python -m agent.evaluation.database_init --grants`。仅本次进程提供 `EVALUATION_ADMIN_DB_USER`、`EVALUATION_ADMIN_DB_PASSWORD`，并分别设置 `EVALUATION_DB_*`、`EVALUATION_API_DB_*`、`EVALUATION_RELEASE_DB_*` 的 USER 与 PASSWORD。使用新的专属账号，脚本不回收其他软件历史授予的权限。默认账号来源为 localhost，容器部署在专用网络内用 `EVALUATION_DB_ACCOUNT_HOST=%`。
 - API 只需在线库地址、来源账号和评测 API 账号。Worker 仅需评测地址、Worker 账号及其实际使用的模型配置。发布进程读取在线发布状态和离线报告。不要将管理员密码传入这三个常驻进程。
+- 已经初始化过独立评测库的环境，升级后以评测管理员再执行一次 `python -m agent.evaluation.database_init --grants`。原报告保留，Worker 需要读回当前执行批次的审计信息才能生成报告。命令行、原生启动器和 Compose 的评测进程直连时只使用 `EVALUATION_MODEL_API_KEY`。切换前配置专属密钥，规则检查不需要填写。原生网关模式仅使用 `LLM_GATEWAY_EVALUATION_KEY`，不会切回直连。
 
 ## 从单库迁移
 
