@@ -109,11 +109,11 @@ def model_config():
     # Deliberately excludes credentials. The provider origin is server-owned.
     import os
     from agent.platform.runtime import runtime_configuration
-    from agent.platform.gateway import model_endpoint
-    endpoint = model_endpoint()
+    from agent.platform.gateway import model_origin
+    base_url, via_gateway = model_origin()
     snapshot = runtime_configuration.snapshot()
     model = snapshot.models.main
     return {"model": model.model, "provider": "deepseek", "temperature": model.temperature,
-            "baseUrl": endpoint.base_url, "transport": "higress" if endpoint.via_gateway else "direct",
+            "baseUrl": base_url, "transport": "higress" if via_gateway else "direct",
             "maxTokens": min(4000, model.maxTokens), "thinking": "disabled",
             "runtimeConfigFingerprint": snapshot.fingerprint}

@@ -228,6 +228,27 @@ def run_evaluation_api(launch_id):
     )
 
 
+def run_release_api(launch_id):
+    port = int(os.getenv("RELEASE_API_PORT", "8092"))
+    if not 1 <= port <= 65535 or port in (BACKEND_PORT, FRONTEND_PORT, int(os.getenv("EVALUATION_API_PORT", "8091"))):
+        raise ValueError("RELEASE_API_PORT must be a separate port from 1 to 65535")
+    allowed = {
+        "SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "TMPDIR", "USERPROFILE",
+        "USERNAME", "USER", "HOME", "LOCALAPPDATA", "LANG", "LC_ALL", "TZ", "PYTHONUTF8",
+        "MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "MYSQL_CONNECT_TIMEOUT",
+        "RELEASE_SOURCE_USER", "RELEASE_SOURCE_PASSWORD", "AGENT_PROMPT_RELEASES_ENABLED",
+        "EVALUATION_DB_HOST", "EVALUATION_DB_PORT", "EVALUATION_DB_NAME",
+        "EVALUATION_RELEASE_DB_USER", "EVALUATION_RELEASE_DB_PASSWORD", "MODEL_PRICES_JSON",
+        "DEEPSEEK_BASE_URL", "LLM_GATEWAY_ENABLED", "LLM_GATEWAY_BASE_URL",
+        "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL", "NACOS_ENABLED", "NACOS_ALLOWED_MODELS",
+    }
+    env = {k: v for k, v in os.environ.items() if k in allowed or k.startswith("PROMPT_CANARY_GUARD_")}
+    env.update(PYTHONPATH=str(PROJECT_ROOT / "src"), PYTHONUNBUFFERED="1", PYTHON_DOTENV_DISABLED="1")
+    env[LAUNCH_ENV] = launch_id
+    return _start_process("Release", [sys.executable, "-m", "uvicorn", "api_view.release_main:app",
+                                      "--host", "127.0.0.1", "--port", str(port)], PROJECT_ROOT, env)
+
+
 def _check_running(name, proc):
     code = proc.poll()
     if code is not None:
@@ -347,6 +368,7 @@ def main():
     print("[System] Starting DeepAgent services...")
     backend_proc = None
     evaluation_proc = None
+    release_proc = None
     frontend_proc = None
     previous_handlers = {}
 
@@ -378,6 +400,11 @@ def main():
                 evaluation_proc = run_evaluation_api(launch_id)
             except (OSError, ValueError) as exc:
                 print(f"[Evaluation] API startup failed ({type(exc).__name__}). Chat remains available.")
+        if os.getenv("START_RELEASE_API", "true").lower() in {"1", "true", "yes"}:
+            try:
+                release_proc = run_release_api(launch_id)
+            except (OSError, ValueError) as exc:
+                print(f"[Release] API startup failed ({type(exc).__name__}). Chat remains available.")
         frontend_proc = run_frontend(launch_id)
         _wait_for_service(
             "Frontend", frontend_proc, f"http://127.0.0.1:{FRONTEND_PORT}/",
@@ -391,6 +418,9 @@ def main():
         while True:
             _check_running("Backend", backend_proc)
             _check_running("Frontend", frontend_proc)
+            if release_proc is not None and release_proc.poll() is not None:
+                print("[Release] API stopped. Chat remains available. Check the release service log.")
+                release_proc = None
             if evaluation_proc is not None and evaluation_proc.poll() is not None:
                 print("[Evaluation] API stopped. Chat remains available. Check the evaluation service log.")
                 evaluation_proc = None
@@ -404,7 +434,7 @@ def main():
         # 清理期间忽略重复的 Ctrl+C，避免再次打断而留下子进程。
         for sig in previous_handlers:
             signal.signal(sig, signal.SIG_IGN)
-        processes = [proc for proc in (frontend_proc, evaluation_proc, backend_proc) if proc is not None]
+        processes = [proc for proc in (frontend_proc, release_proc, evaluation_proc, backend_proc) if proc is not None]
         if processes:
             print("\n[System] Stopping services...")
             failures = []

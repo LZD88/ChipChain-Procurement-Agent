@@ -86,8 +86,6 @@ app.include_router(chat.router, prefix="/api", tags=["对话"])
 # 历史记录相关接口
 app.include_router(history.router, prefix="/api", tags=["历史记录"])
 app.include_router(decisions.router, prefix="/api", tags=["决策证据"])
-from api_view.api import prompt_releases
-app.include_router(prompt_releases.router, prefix="/api", tags=["提示词发布"])
 from api_view.api import integrations
 app.include_router(integrations.router, prefix="/api", tags=["配置与观测"])
 from api_view.api import diagnostics

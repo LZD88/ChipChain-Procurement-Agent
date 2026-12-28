@@ -5,7 +5,7 @@ import vue from '@vitejs/plugin-vue'
 export default defineConfig(({ mode }) => {
   // 仅在 Vite 配置阶段读取服务端口，不将根目录密钥暴露给浏览器。
   const projectRoot = fileURLToPath(new URL('..', import.meta.url))
-  const env = loadEnv(mode, projectRoot, ['BACKEND_', 'FRONTEND_'])
+  const env = loadEnv(mode, projectRoot, ['BACKEND_', 'FRONTEND_', 'RELEASE_API_', 'EVALUATION_API_'])
   let backendHost = env.BACKEND_HOST || '0.0.0.0'
   if (['0.0.0.0', '::'].includes(backendHost)) backendHost = 'localhost'
   if (backendHost.includes(':') && !backendHost.startsWith('[')) backendHost = `[${backendHost}]`
@@ -22,6 +22,14 @@ export default defineConfig(({ mode }) => {
         : {},
       proxy: {
         // 后端路由已经带 /api 前缀，无需 rewrite。
+        '/api/prompt-releases': {
+          target: env.RELEASE_API_URL || `http://${backendHost}:${env.RELEASE_API_PORT || 8092}`,
+          changeOrigin: true,
+        },
+        '/api/evaluations': {
+          target: env.EVALUATION_API_URL || `http://${backendHost}:${env.EVALUATION_API_PORT || 8091}`,
+          changeOrigin: true,
+        },
         '/api': {
           target: backendUrl,
           changeOrigin: true,
