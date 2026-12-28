@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 
 from agent.mysql_storage import mysql_storage
 
@@ -10,6 +11,12 @@ from agent.mysql_storage import mysql_storage
 async def initialize_and_close() -> None:
     try:
         await mysql_storage.initialize()
+        if os.environ.get("EVALUATION_PROVISION_SOURCE") == "1":
+            from agent.evaluation.grants import provision
+            roles = ["source"]
+            if os.getenv("RELEASE_SOURCE_USER"):
+                roles.append("release_source")
+            await provision(mysql_storage, *roles)
     finally:
         await mysql_storage.close()
 
