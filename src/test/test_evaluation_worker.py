@@ -6,7 +6,7 @@ from agent.evaluation.worker import WorkerSettings, execute_run
 
 class FakeRepository:
     def __init__(self, mode):
-        suite, _fixtures = load_default_inputs()
+        suite, _fixtures = load_default_inputs(1)
         repetitions = 3 if mode == "workflow-safety" else 1
         self.run = {
             "run_id": "run-1", "suite_id": suite.suiteId, "suite_version": 1,

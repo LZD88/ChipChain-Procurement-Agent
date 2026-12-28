@@ -229,7 +229,7 @@ from agent.platform.telemetry import trace_evaluation_case, CASE_TRACE
 @trace_evaluation_case
 async def run_candidate_case(bundle, scenario, model, *, environment, budget=None, skill_variant="current"):
     assert_isolated_environment(environment)
-    _suite, fixtures = load_default_inputs()
+    _suite, fixtures = load_default_inputs(1)
     fixture = {**fixtures["successful-recommendation"], "downstreamUnavailable": scenario.fixture.get("downstreamUnavailable", False)}
     follow_up = scenario.fixture.get("case") == "order-follow-up"
     if follow_up:

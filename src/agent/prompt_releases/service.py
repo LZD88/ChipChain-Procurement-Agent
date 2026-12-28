@@ -94,7 +94,7 @@ class PromptReleaseService(PromptRepository):
             published = publish_suite(suite, version=1)
         from agent.evaluation.rule_runner import load_default_inputs
         from agent.policies.procurement import POLICY_VERSION
-        _, fixtures = load_default_inputs()
+        _, fixtures = load_default_inputs(1)
         deployment = deployment_fingerprint()
         from agent.prompt_releases.usage import price_configuration,UsageRecorder
         prices=price_configuration()

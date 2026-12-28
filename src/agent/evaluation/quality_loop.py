@@ -202,7 +202,11 @@ async def update_governance(storage, suite_id, version, body, actor):
     if suite_id.startswith(('wb-','replay-')):raise ValueError('冻结执行快照不能作为可编辑套件')
     if suite_id not in {'agent-real','default-procurement','prompt-release-v2'} and not await EvaluationRepository(storage).get_suite(suite_id,version):
         raise ValueError('套件版本不存在')
-    if suite_id in {'agent-real','default-procurement','prompt-release-v2'} and version!=1:raise ValueError('内置目录版本为 1')
+    if suite_id == 'default-procurement':
+        from agent.evaluation.rule_runner import load_default_inputs
+        load_default_inputs(version)
+    elif suite_id in {'agent-real', 'prompt-release-v2'} and version != 1:
+        raise ValueError("该套件仅支持版本 1")
     data=body.model_dump(exclude={'revision'});data['source']=redact_question(data['source'])
     async with storage.cursor(transaction=True) as cur:
         if body.revision==0:

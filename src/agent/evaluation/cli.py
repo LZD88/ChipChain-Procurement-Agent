@@ -10,7 +10,7 @@ from pathlib import Path
 from agent.evaluation.comparison import compare_runs, evaluate_regression_gates
 from agent.evaluation.metrics import calculate_metrics
 from agent.evaluation.reporting import portable_report, render_markdown
-from agent.evaluation.rule_runner import load_default_inputs, run_rule_contract
+from agent.evaluation.rule_runner import DEFAULT_VERSION, load_default_inputs, run_rule_contract
 from agent.evaluation.schemas import EvaluationSuite
 
 
@@ -49,12 +49,14 @@ def _validate_suite(args) -> int:
 
 def _run_rule(args) -> int:
     if args.suite or args.fixtures:
+        if args.default_version is not None:
+            raise ValueError("--default-version cannot be combined with custom inputs")
         if not args.suite or not args.fixtures:
             raise ValueError("--suite and --fixtures must be supplied together")
         suite = EvaluationSuite.model_validate(_read_json(args.suite))
         fixtures = _read_json(args.fixtures)
     else:
-        suite, fixtures = load_default_inputs()
+        suite, fixtures = load_default_inputs(args.default_version or DEFAULT_VERSION)
     report = run_rule_contract(suite, fixtures, policy_version=args.policy)
     report["metrics"] = calculate_metrics(report)["metrics"]
     body = portable_report(report)
@@ -87,6 +89,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = subparsers.add_parser("run-rule-contract", help="execute isolated deterministic cases")
     run.add_argument("--suite")
     run.add_argument("--fixtures")
+    run.add_argument("--default-version", choices=[1, 2], type=int)
     run.add_argument("--policy", default="supplier-score-v1")
     run.add_argument("--format", choices=("json", "markdown"), default="json")
     run.add_argument("--output")

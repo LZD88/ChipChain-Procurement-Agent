@@ -1,9 +1,13 @@
 # 采购决策评测系统
 
-评测系统用于证明规则与工作流在固定输入下的正确性、安全性和稳定性。它输出的是离线/测试证据，
-不是线上准确率、采购节省或业务 ROI。默认套件位于
-`src/evaluation/suites/default-v1.json`，冻结数据位于
-`src/evaluation/fixtures/procurement-fixtures-v1.json`。
+默认采购套件 v2 共 20 个场景，包含 16 个规则和 4 个工作流安全场景。新增场景覆盖多供应商取舍、分级信用、预算精度、最低起订量、失效报价、资料不全以及多项限制同时无解。结果只描述固定输入的表现，无法直接推算线上采购收益。
+
+评测中心按版本选套件，可单独运行旧版 10 个场景。v2 由 `src/evaluation/suites/default-v1.json` 和 `default-v2.json` 增量合成，冻结数据同样按 `src/evaluation/fixtures/procurement-fixtures-v1.json` 和 `procurement-fixtures-v2.json` 组合。增量文件不能单独作为完整套件传给 CLI。任务按版本记录输入指纹，旧版回放仍检查原有部署与指纹，提示词门禁继续独立使用原样本。
+
+```powershell
+python -m agent.evaluation.cli run-rule-contract --default-version 2 --format markdown
+python -m agent.evaluation.cli run-rule-contract --default-version 1 --format markdown
+```
 
 ## 1. 套件编写与发布
 

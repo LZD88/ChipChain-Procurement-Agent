@@ -253,3 +253,21 @@ async def test_online_failure_capture_is_owner_scoped_and_replays_original_quest
     run = await wb.repository.get_run(replay["runId"])
     assert run["execution_mode"] == "experiment"
     assert run["manifest"]["repetitionCount"] == 3
+
+
+@pytest.mark.asyncio
+async def test_default_suite_and_original_release_use_their_own_cases(prompt_db):
+    wb = Workbench(prompt_db)
+    await wb.prompts.initialize("alice")
+    catalog = [s for s in (await wb.catalog())["suites"] if s["suiteId"] == "default-procurement"]
+    assert [(s["version"], len(s["scenarios"])) for s in catalog] == [(2, 20), (1, 10)]
+    for options, count, version in (({}, 16, 2), ({"suiteVersion": 1}, 6, 1)):
+        task = TaskRequest(suiteId="default-procurement", executionMode="rule-contract", **options)
+        run_id = (await wb.create_task(task, "alice"))["runId"]
+        assert await wb.repository.claim_next_run(worker_id="two-versions") == run_id
+        await execute_run(wb.repository, run_id, claim_token="two-versions", environment={})
+        report = await wb.repository.get_report(run_id)
+        assert report["status"] == "COMPLETED"
+        assert report["manifest"]["fixtureVersion"] == f"procurement-fixtures-v{version}"
+        assert len(report["cases"]) == count
+        assert all(case["status"] == "PASSED" for case in report["cases"])

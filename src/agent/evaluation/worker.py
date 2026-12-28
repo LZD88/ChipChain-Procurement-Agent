@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import socket
 from uuid import uuid4
 from dataclasses import dataclass, field
 
@@ -12,7 +11,7 @@ import aiomysql
 
 from agent.evaluation.metrics import calculate_metrics
 from agent.evaluation.repository import EvaluationRepository
-from agent.evaluation.rule_runner import load_default_inputs, run_rule_contract
+from agent.evaluation.rule_runner import fixtures_for, run_rule_contract
 from agent.evaluation.schemas import EvaluationSuite
 from agent.evaluation.workflow_runner import run_workflow_safety
 from agent.mysql_storage import MySQLStorage
@@ -105,8 +104,10 @@ async def _execute_claimed(repository, run, *, environment=None, lease_seconds=1
             "incomplete": True, "reason": "published_suite_missing", "metrics": [],
         })
     suite = EvaluationSuite.model_validate(suite_row["suite"])
-    _default_suite, fixtures = load_default_inputs()
     try:
+        if run["manifest"].get("fixtureVersion", suite.fixtureVersion) != suite.fixtureVersion:
+            raise ValueError("queued evaluation fixture version changed")
+        fixtures = fixtures_for(suite.fixtureVersion)
         if run["manifest"].get("runnerVersion") == "workbench-v1":
             from agent.prompt_releases.bundles import digest, deployment_fingerprint
             if (run["manifest"]["deploymentFingerprint"] != deployment_fingerprint()
@@ -175,7 +176,6 @@ async def run_worker(*, once: bool | None = None):
     settings = WorkerSettings.from_env()
     storage = await create_worker_storage(settings)
     repository = EvaluationRepository(storage)
-    worker_id = os.getenv("EVALUATION_WORKER_ID") or f"{socket.gethostname()}-{os.getpid()}"
     once = (os.getenv("EVALUATION_WORKER_ONCE", "false").lower() == "true"
             if once is None else once)
     from agent.platform.runtime import runtime_configuration
@@ -193,6 +193,7 @@ async def run_worker(*, once: bool | None = None):
                 worker_id=claim_token, lease_seconds=settings.lease_seconds,
             )
             if run_id:
+                runtime_configuration.load_cache()
                 heartbeat.current_run = run_id
                 await heartbeat.beat()
                 try:
@@ -220,16 +221,31 @@ def main():
     settings = {} if os.getenv("PYTHON_DOTENV_DISABLED", "").lower() in {"true", "1", "yes"} else dotenv_values(
         Path(__file__).resolve().parents[3] / ".env", encoding="utf-8",
     )
+    from agent.platform.gateway import gateway_enabled
+    allowed = {
+        "EVALUATION_MODEL_API_KEY", "DEEPSEEK_BASE_URL", "MODEL_PRICES_JSON",
+        "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL", "LLM_GATEWAY_ENABLED",
+        "LLM_GATEWAY_BASE_URL", "LLM_GATEWAY_EVALUATION_KEY",
+    }
     for key, value in settings.items():
-        if key.startswith(("EVALUATION_API_", "EVALUATION_SOURCE_", "EVALUATION_ADMIN_", "EVALUATION_RELEASE_")):
-            continue
-        if value is not None and (key.startswith(("EVALUATION_", "NACOS_", "LANGFUSE_", "LLM_GATEWAY_")) or key in {"MYSQL_HOST", "MYSQL_PORT", "MYSQL_DATABASE", "DEEPSEEK_API_KEY", "DEEPSEEK_BASE_URL", "MCP_GATEWAY_ENABLED", "MCP_GATEWAY_BASE_URL"}):
+        if value is not None and (key in allowed or key.startswith((
+            "EVALUATION_DB_", "EVALUATION_WORKER_", "EVALUATION_PRICE_", "NACOS_", "LANGFUSE_",
+        ))):
             os.environ.setdefault(key, value)
-    for key in PRODUCTION_CREDENTIAL_KEYS:
+    # A later SDK import must not reload the online service's .env into this process.
+    os.environ["PYTHON_DOTENV_DISABLED"] = "1"
+    for key in (*PRODUCTION_CREDENTIAL_KEYS, "LLM_GATEWAY_API_KEY", "MCP_GATEWAY_API_KEY"):
         os.environ.pop(key, None)
     for key in tuple(os.environ):
-        if key.startswith(("MYSQL_", "EVALUATION_API_", "EVALUATION_SOURCE_", "EVALUATION_ADMIN_", "EVALUATION_RELEASE_")):
+        if key.startswith(("MYSQL_", "RELEASE_SOURCE_", "EVALUATION_API_", "EVALUATION_SOURCE_",
+                           "EVALUATION_ADMIN_", "EVALUATION_RELEASE_")):
             os.environ.pop(key, None)
+    direct = os.environ.pop("EVALUATION_MODEL_API_KEY", "")
+    if gateway_enabled():
+        os.environ.pop("DEEPSEEK_API_KEY", None)
+    else:
+        os.environ.pop("LLM_GATEWAY_EVALUATION_KEY", None)
+        os.environ["DEEPSEEK_API_KEY"] = direct
     asyncio.run(run_worker())
 
 

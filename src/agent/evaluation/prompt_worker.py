@@ -45,13 +45,14 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
             raise ValueError("suite fingerprint mismatch")
         if not experiment and suite.content_fingerprint() != fixed.content_fingerprint():
             raise ValueError("candidate suites must match server-owned fixtures")
+        from agent.evaluation.rule_runner import fixtures_for, load_default_inputs
+        if (manifest["fixtureVersion"] != suite.fixtureVersion
+                or manifest["fixtureFingerprint"] != digest(fixtures_for(suite.fixtureVersion))):
+            raise ValueError("fixtures changed since evaluation was queued")
         configuration = model_config()
         if experiment:
             from agent.evaluation.workbench import Variant, configuration_for
             configuration = configuration_for(Variant(modelId=manifest["modelId"]))
-            from agent.evaluation.rule_runner import load_default_inputs
-            if manifest["fixtureFingerprint"] != digest(load_default_inputs()[1]):
-                raise ValueError("fixtures changed since evaluation was queued")
         if manifest["modelConfigFingerprint"] != digest(configuration):
             raise ValueError("provider configuration changed")
         from langchain_openai import ChatOpenAI
@@ -77,8 +78,13 @@ async def execute_candidate(repository, run, *, lease_seconds=120, environment=N
         from agent.evaluation.rule_runner import run_rule_contract
         from agent.evaluation.workflow_runner import run_workflow_safety
         full_release = not experiment and selected is None
-        rules = run_rule_contract() if full_release else None
-        safety = await run_workflow_safety(environment=environment) if full_release else None
+        rules = safety = None
+        if full_release:
+            # The release gate has its own fixed contract, independent of the workbench default.
+            contract_suite, fixtures = load_default_inputs(1)
+            rules = run_rule_contract(contract_suite, fixtures)
+            safety = await run_workflow_safety(
+                environment=environment, suite=contract_suite, fixtures=fixtures)
         report.update(workerConfirmed=True, evidenceFingerprint=digest(persisted["cases"]),
                       contractEvidence={"rule": rules, "safety": safety},
                       budgetVersion="prompt-budget-v1", caseTimeoutSeconds=60,

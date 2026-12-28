@@ -16,14 +16,34 @@ from agent.policies.registry import get_policy
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def load_default_inputs():
-    suite = EvaluationSuite.model_validate_json(
-        (ROOT / "evaluation" / "suites" / "default-v1.json").read_text(encoding="utf-8")
-    )
-    fixtures = json.loads(
-        (ROOT / "evaluation" / "fixtures" / "procurement-fixtures-v1.json").read_text(encoding="utf-8")
-    )
-    return suite, fixtures
+DEFAULT_VERSION = 2
+
+
+def load_default_inputs(version: int = DEFAULT_VERSION) -> tuple[EvaluationSuite, dict]:
+    if version not in (1, 2):
+        raise ValueError("没有这个默认套件版本")
+    base = ROOT / "evaluation"
+    suite = json.loads((base / "suites/default-v1.json").read_text(encoding="utf-8"))
+    fixtures = json.loads((base / "fixtures/procurement-fixtures-v1.json").read_text(encoding="utf-8"))
+    if version == 2:
+        extra = json.loads((base / "suites/default-v2.json").read_text(encoding="utf-8"))
+        additions = json.loads((base / "fixtures/procurement-fixtures-v2.json").read_text(encoding="utf-8"))
+        if (extra.pop("extends") != 1 or fixtures.keys() & additions.keys()
+                or {s["fixture"]["case"] for s in extra["scenarios"]} != additions.keys()):
+            raise ValueError("新版采购场景的输入与原版本冲突或不完整")
+        suite["scenarios"].extend(extra.pop("scenarios"))
+        suite.update(extra)
+        fixtures.update(additions)
+    return EvaluationSuite.model_validate(suite), fixtures
+
+
+def fixtures_for(version: str) -> dict:
+    # Traffic, custom suites and the prompt release gate were published with the original inputs.
+    if version.startswith("procurement-fixtures-") and version not in {
+        "procurement-fixtures-v1", "procurement-fixtures-v2",
+    }:
+        raise ValueError("缺少匹配的采购样本版本")
+    return load_default_inputs(2 if version == "procurement-fixtures-v2" else 1)[1]
 
 
 def fixture_digest(fixtures: dict) -> str:

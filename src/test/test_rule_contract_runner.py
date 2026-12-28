@@ -18,7 +18,7 @@ def test_default_rule_contract_is_deterministic_green_and_offline(monkeypatch):
     second = run_rule_contract()
     assert first == second
     assert first["status"] == "COMPLETED"
-    assert len(first["cases"]) == 6
+    assert len(first["cases"]) == 16
     assert all(case["status"] == "PASSED" for case in first["cases"])
     assert all(assertion["status"] == "PASSED" for case in first["cases"] for assertion in case["assertions"])
 

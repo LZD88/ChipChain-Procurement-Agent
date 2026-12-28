@@ -14,7 +14,7 @@ from typing import Literal
 
 from agent.evaluation.manifest import EvaluationRunManifest, RetrySelection
 from agent.evaluation.repository import EvaluationRepository, EvaluationConflictError
-from agent.evaluation.rule_runner import load_default_inputs
+from agent.evaluation.rule_runner import DEFAULT_VERSION, fixtures_for, load_default_inputs
 from agent.evaluation.schemas import EvaluationScenario, EvaluationSuite, publish_suite
 from agent.evidence_sanitizer import sanitize_event, reject_secret_bearing
 from agent.prompt_releases.bundles import digest, model_config, deployment_fingerprint
@@ -53,7 +53,8 @@ class Variant(BaseModel):
 
 class TaskRequest(Variant):
     suiteId: str = Field(default="agent-real", pattern=r"^[a-z0-9][a-z0-9_-]{1,63}$")
-    suiteVersion: int = Field(default=1, ge=1)
+    suiteVersion: int = Field(default_factory=lambda data: (
+        DEFAULT_VERSION if data.get("suiteId") == "default-procurement" else 1), ge=1)
     executionMode: Literal["rule-contract", "workflow-safety", "experiment"] = "experiment"
     repetitions: int = Field(default=1, ge=1, le=20)
     advisoryJudge: bool = False
@@ -144,11 +145,14 @@ class Workbench:
         self.prompts = PromptRepository(online(storage))
 
     async def catalog(self):
-        suite, _ = load_default_inputs()
         items = [{"suiteId": "agent-real", "version": 1, "title": "Agent 真实调用评测",
-                  "modes": ["experiment"], "scenarios": [s.model_dump() for s in real_suite("evaluation-system").scenarios]},
-                 {"suiteId": suite.suiteId, "version": 1, "title": suite.title,
-                  "modes": ["rule-contract", "workflow-safety"], "scenarios": [s.model_dump() for s in suite.scenarios]}]
+                  "modes": ["experiment"], "scenarios": [s.model_dump() for s in real_suite("evaluation-system").scenarios]}]
+        for version in (DEFAULT_VERSION, 1):
+            suite, _ = load_default_inputs(version)
+            items.append({"suiteId": suite.suiteId, "version": version,
+                          "title": f"{suite.title} · v{version}（{len(suite.scenarios)} 场景）",
+                          "modes": ["rule-contract", "workflow-safety"],
+                          "scenarios": [s.model_dump() for s in suite.scenarios]})
         for row in await self.repository.list_suites(size=100):
             if row["suite_id"].startswith(("wb-", "replay-")) or any(i["suiteId"] == row["suite_id"] and i["version"] == row["version"] for i in items):
                 continue
@@ -185,9 +189,8 @@ class Workbench:
                 raise ValueError("Agent 真实调用套件必须使用真实实验模式")
             source = real_suite(actor)
         else:
-            default, _ = load_default_inputs()
-            if request.suiteId == default.suiteId and request.suiteVersion == 1:
-                source = default
+            if request.suiteId == "default-procurement":
+                source, _ = load_default_inputs(request.suiteVersion)
             else:
                 stored = await self.repository.get_suite(request.suiteId, request.suiteVersion)
                 if not stored:
@@ -231,7 +234,7 @@ class Workbench:
         await freeze_prompt(self.storage, bundle)
         configuration = configuration_for(variant)
         deployment = deployment_fingerprint()
-        _, fixtures = load_default_inputs()
+        fixtures = fixtures_for(suite.fixtureVersion)
         price_key = "EVALUATION_PRICE_" + configuration["model"].upper().replace("-", "_")
         prices = {}
         if os.getenv(price_key + "_INPUT_PER_1K") and os.getenv(price_key + "_OUTPUT_PER_1K"):
@@ -436,7 +439,7 @@ class Workbench:
         plan = retry_plan(report, categories)
         if not plan["eligible"] or len(plan["samples"]) != expected_count:
             raise EvaluationConflictError(plan["blockedReason"] or "可重跑的样本数不符，请刷新原报告")
-        inputs = load_default_inputs()[1]
+        inputs = fixtures_for(source["manifest"]["fixtureVersion"])
         deployment, fixtures = deployment_fingerprint(), digest(inputs)
         manifest = await self._validated_rerun_input(source, deployment, fixtures)
         if manifest.executionMode in {"rule-contract", "workflow-safety"} and manifest.runnerVersion != "workbench-v1":
@@ -480,7 +483,8 @@ class Workbench:
             return {"runId": saved["ids"][selected], "status": "QUEUED", "experimentId": saved["experimentId"]}
 
         sources = await self._rerun_pair(original["manifest"]["experimentId"]) if paired else [original]
-        deployment, fixtures = deployment_fingerprint(), digest(load_default_inputs()[1])
+        deployment = deployment_fingerprint()
+        fixtures = digest(fixtures_for(original["manifest"]["fixtureVersion"]))
         manifests = [await self._validated_rerun_input(source, deployment, fixtures) for source in sources]
         failure_id = manifests[0].failureCaseId
         if paired and any(manifest.failureCaseId for manifest in manifests):
@@ -569,7 +573,7 @@ class Workbench:
         scenario = next(s for s in suite["suite"]["scenarios"] if s["id"] == request.scenarioId)
         reject_secret_bearing(scenario["fixture"])
         frozen = {**suite["suite"], "scenarios": [scenario]}
-        fixtures = load_default_inputs()[1]
+        fixtures = fixtures_for(report["manifest"]["fixtureVersion"])
         if report["manifest"]["fixtureFingerprint"] != digest(fixtures):
             raise ValueError("原运行的测试数据已变化，无法恢复原始输入，请从当前评测重新保存")
         snapshot = {"suite": frozen, "fixtures": fixtures, "sourceManifest": report["manifest"], "case": sanitize_event(case)}
@@ -599,7 +603,7 @@ class Workbench:
         saved=await self.cached_task(actor,"replay",idempotency_key,body)
         if saved: return {"failureId":failure_id,"runId":saved["ids"][0],"status":"QUEUED"}
         row, snapshot = await self.failure(failure_id)
-        if digest(load_default_inputs()[1]) != digest(snapshot["fixtures"]):
+        if digest(fixtures_for(snapshot["suite"]["fixtureVersion"])) != digest(snapshot["fixtures"]):
             raise ValueError("冻结的测试数据与当前版本不同，需恢复对应数据版本后再重跑")
         mode = snapshot["sourceManifest"]["executionMode"]
         mode = "experiment" if mode == "prompt-candidate" else mode
