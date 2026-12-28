@@ -11,6 +11,22 @@ from test_prompt_repository_mysql import prompt_db
 
 
 @pytest.mark.asyncio
+async def test_concurrent_new_transcripts_and_replacement_do_not_lose_messages(prompt_db):
+    ids = [str(uuid4()) for _ in range(32)]
+
+    async def save(thread):
+        await prompt_db.save_display_messages(thread, [{"content": thread}, {"content": "ack"}])
+
+    await asyncio.gather(*(save(thread) for thread in ids))
+    for thread in ids:
+        assert await prompt_db.get_display_messages(thread) == [{"content": thread}, {"content": "ack"}]
+    await prompt_db.save_display_messages(ids[0], [{"content": "changed"}])
+    assert await prompt_db.get_display_messages(ids[0]) == [{"content": "changed"}]
+    await prompt_db.save_display_messages(ids[0], [])
+    assert not await prompt_db.get_display_messages(ids[0])
+
+
+@pytest.mark.asyncio
 async def test_concurrent_retries_create_only_one_run(prompt_db):
     repo = ChatRunRepository(prompt_db)
     request_id = uuid4()

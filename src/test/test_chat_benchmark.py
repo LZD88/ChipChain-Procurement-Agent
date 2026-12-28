@@ -7,7 +7,7 @@ import httpx
 import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from benchmark_chat import distribution, quote
+from benchmark_chat import distribution, quote, stage_timings
 
 
 def test_nearest_rank_uses_only_measured_values():
@@ -27,3 +27,9 @@ async def test_http_200_without_completed_quote_is_not_success(tail):
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond), base_url="http://test") as client:
         result = await quote(client)
     assert result.error and result.total is None
+
+
+def test_nested_stage_time_counts_only_measured_requests_without_double_counting():
+    values = stage_timings([[{"stage": "tool", "start": 0.1, "end": 0.5},
+                             {"stage": "tool", "start": 0.2, "end": 0.4}], []])
+    assert values["tool"] == {"samples": 1, "p50": 400, "p95": 400, "p99": 400}

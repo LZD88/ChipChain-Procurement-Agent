@@ -152,7 +152,8 @@ async def stream_chat_response(
             if direct:
                 graph = agent_loader.get_direct_response_agent(direct_response)
             elif mode == "standard_quote":
-                graph = agent_loader.get_standard_quote_agent(route.quote)
+                with current_stage("graph_setup"):
+                    graph = agent_loader.get_standard_quote_agent(route.quote, thread_id)
             elif mode == "lightweight":
                 graph = agent_loader.get_lightweight_agent(**options)
             else:

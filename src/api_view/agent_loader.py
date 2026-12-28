@@ -187,10 +187,10 @@ class AgentLoader:
             )
         return self._lightweight_graph
 
-    def get_standard_quote_agent(self, quote):
+    def get_standard_quote_agent(self, quote, thread_id: str):
         tools = self._precomputed.analyst_mcp_tools if self._precomputed else ()
         tool = next((candidate for candidate in tools if candidate.name == "procurement_compare"), None)
-        return build_standard_quote_graph(tool, quote, checkpointer=mysql_storage.checkpointer)
+        return build_standard_quote_graph(tool, quote, checkpointer=mysql_storage.quote_checkpointer(thread_id))
 
     async def _checkpoint_pending_writes(self, thread_id: str) -> list[PendingWrite]:
         checkpoint = await mysql_storage.checkpointer.aget_tuple(self.create_config(thread_id))

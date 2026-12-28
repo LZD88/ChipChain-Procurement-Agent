@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
@@ -51,7 +51,18 @@ async def quote(client):
     try:
         async with asyncio.timeout(45), client.stream("POST", "/api/chat/stream", json=payload) as response:
             if response.status_code != 200:
-                return Sample(request_id, error=f"http_{response.status_code}")
+                reason = f"http_{response.status_code}"
+                if response.status_code == 503:
+                    await response.aread()
+                    try:
+                        detail = response.json().get("detail")
+                    except (ValueError, AttributeError):
+                        detail = None
+                    if isinstance(detail, dict) and detail.get("code") == "input_guard_unavailable":
+                        reason = "guard_unavailable"
+                    elif isinstance(detail, str) and "保存" in detail:
+                        reason = "message_write_failed"
+                return Sample(request_id, error=reason)
             async for line in response.aiter_lines():
                 if not line.startswith("data:"):
                     continue
@@ -86,7 +97,7 @@ async def verified(db, samples):
     ids = [s.request for s in samples]
     async with db.cursor() as cursor:
         await cursor.execute("""
-            SELECT r.request_id,r.thread_id,d.decision_id
+            SELECT r.request_id,r.thread_id,d.decision_id,a.summary_json
             FROM chat_runs r
             JOIN procurement_decisions d ON d.thread_id=r.thread_id AND d.owner_user_id=r.user_id
             JOIN agent_request_diagnostics a ON a.request_id=r.diagnostic_id AND a.owner_user_id=r.user_id
@@ -98,8 +109,28 @@ async def verified(db, samples):
         """, (tuple(ids),))
         rows = await cursor.fetchall()
     occurrences = Counter(row["request_id"] for row in rows)
-    return {(r["request_id"], r["thread_id"], r["decision_id"]) for r in rows
-            if occurrences[r["request_id"]] == 1}
+    return {(r["request_id"], r["thread_id"], r["decision_id"]): json.loads(r["summary_json"])["stages"]
+            for r in rows if occurrences[r["request_id"]] == 1}
+
+
+def stage_timings(samples) -> dict:
+    """Union intervals of one kind per request. Nested stages cannot be added together."""
+    measured = defaultdict(list)
+    for intervals in samples:
+        groups = defaultdict(list)
+        for span in intervals:
+            if span["stage"] in {"input_check", "classification", "standard_quote", "tool",
+                                 "guard_config", "guard_setup", "guard_check", "graph_setup",
+                                 "checkpoint_wait", "checkpoint_io"}:
+                groups[span["stage"]].append((span["start"], span["end"]))
+        for key, spans in groups.items():
+            end = duration = 0
+            for a, b in sorted(spans):
+                duration += max(0, b - max(a, end))
+                end = max(end, b)
+            measured[key].append(duration)
+    return {key: {"samples": len(values), **distribution(values)}
+            for key, values in sorted(measured.items())}
 
 
 async def run_stage(concurrency: int, requests: int, *, client, db, counts) -> dict:
@@ -145,6 +176,7 @@ async def run_stage(concurrency: int, requests: int, *, client, db, counts) -> d
             "verified": len(success), "successRate": round(len(success) / requests, 5),
             "elapsedSeconds": round(elapsed, 3), "verifiedPerSecond": round(len(success) / elapsed, 3),
             "firstAnswerMs": distribution(s.first for s in success), "totalMs": distribution(s.total for s in success),
+            "stageMs": stage_timings(durable[s.request, s.thread, s.decision] for s in success),
             "failed": dict(failures), "guardChecks": counts["checks"] - checks}
 
 
@@ -183,7 +215,7 @@ async def benchmark(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--erp-jar", type=Path, required=True)
-    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 5, 10])
+    parser.add_argument("--concurrency", type=int, nargs="+", default=[1, 5, 10, 20])
     parser.add_argument("--requests", type=int, default=100, help="Measured requests per concurrency level")
     parser.add_argument("--output", type=Path, default=Path("runtime-logs/benchmark-chat.json"))
     args = parser.parse_args()

@@ -81,6 +81,19 @@ class CompatibleAIOMySQLSaver(AIOMySQLSaver):
     and migration version numbers. Runtime checkpoint serialization stays upstream.
     """
 
+    @asynccontextmanager
+    async def _cursor(self, *, pipeline=False):
+        from agent.diagnostics import CURRENT_DIAGNOSTIC
+        diagnostic = CURRENT_DIAGNOSTIC.get()
+        before = diagnostic.clock() - diagnostic.started if diagnostic else 0
+        async with super()._cursor(pipeline=pipeline) as cur:
+            if diagnostic:
+                diagnostic.interval("checkpoint_wait", before, diagnostic.clock() - diagnostic.started)
+                with diagnostic.stage("checkpoint_io"):
+                    yield cur
+            else:
+                yield cur
+
     async def setup(self):
         hash_migrations = {
             15: ("checkpoints", "thread_id, checkpoint_ns_hash, checkpoint_id"),
@@ -490,12 +503,22 @@ class MySQLStorage:
         self.pool = None
         self._checkpointer = None
         self._initialize_lock = asyncio.Lock()
+        self._quote_savers = {}
 
     @property
     def checkpointer(self):
         if self._checkpointer is None:
             raise RuntimeError("MySQL 尚未初始化，请先 await mysql_storage.initialize()")
         return self._checkpointer
+
+    def quote_checkpointer(self, thread_id: str):
+        # A saver serializes its cursor after reserving a pool slot. Independent conversations
+        # can use separate savers on the same pool with the same schema and serializer.
+        shared = self.checkpointer
+        stripe = hash(thread_id) % 8
+        if stripe not in self._quote_savers:
+            self._quote_savers[stripe] = CompatibleAIOMySQLSaver(self.pool, serde=shared.serde)
+        return self._quote_savers[stripe]
 
     async def initialize(self):
         async with self._initialize_lock:
@@ -563,6 +586,7 @@ class MySQLStorage:
                 )
 
     async def close(self):
+        self._quote_savers.clear()
         self._checkpointer = None
         if self.pool is not None:
             self.pool.close()
@@ -728,15 +752,18 @@ class MySQLStorage:
             rows.append((thread_id, index, json.dumps(
                 msg, ensure_ascii=False, default=_json_default,
             ), now))
-        await cur.execute(
-            "DELETE FROM session_display_messages WHERE thread_id = %s", (thread_id,),
-        )
+        # Deleting an empty range before inserting can deadlock unrelated new threads.
         if rows:
             await cur.executemany(
                 "INSERT INTO session_display_messages "
-                "(thread_id, message_index, message, updated_at) VALUES (%s, %s, %s, %s)",
+                "(thread_id, message_index, message, updated_at) VALUES (%s, %s, %s, %s) "
+                "ON DUPLICATE KEY UPDATE message=VALUES(message), updated_at=VALUES(updated_at)",
                 rows,
             )
+        await cur.execute(
+            "DELETE FROM session_display_messages WHERE thread_id = %s AND message_index >= %s",
+            (thread_id, len(rows)),
+        )
 
     async def get_display_messages(self, thread_id):
         async with self.cursor() as cur:
