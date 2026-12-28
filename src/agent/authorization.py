@@ -10,7 +10,8 @@ EVALUATION_VIEW = "evaluation:view"
 EVALUATION_MAINTAIN = "evaluation:maintain"
 PROMPT_VIEW = "prompt:view"
 PROMPT_MAINTAIN = "prompt:maintain"
-KNOWN_CAPABILITIES = frozenset({DECISION_AUDIT, EVALUATION_VIEW, EVALUATION_MAINTAIN, PROMPT_VIEW, PROMPT_MAINTAIN, "diagnostics:view"})
+TIMING_IMPORT = "procurement:import"
+KNOWN_CAPABILITIES = frozenset({DECISION_AUDIT, EVALUATION_VIEW, EVALUATION_MAINTAIN, PROMPT_VIEW, PROMPT_MAINTAIN, TIMING_IMPORT, "diagnostics:view"})
 
 
 def validate_capability(capability: str) -> str:

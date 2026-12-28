@@ -422,6 +422,8 @@ from agent.prompt_releases.ddl import DDL as PROMPT_DDL
 APPLICATION_DDL.update(PROMPT_DDL)
 from agent.diagnostics import DDL as DIAGNOSTIC_DDL
 APPLICATION_DDL.update(DIAGNOSTIC_DDL)
+from agent.procurement_timings import TIMING_DDL
+APPLICATION_DDL["procurement_task_timings"] = TIMING_DDL
 from agent.evaluation.operations import DDL as OPERATIONS_DDL
 APPLICATION_DDL.update(OPERATIONS_DDL)
 APPLICATION_DDL.update(EVALUATION_ANNOTATION_DDL)

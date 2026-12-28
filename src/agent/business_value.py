@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta, timezone
 
 from agent.usage_budgets import usage_gap
+from agent.procurement_timings import paired_timings
 
 
 # Claim and dispatch joins are unique per owner and decision. A human may answer
@@ -101,6 +102,7 @@ async def business_value(storage, actor: str, hours: int, *, all_users: bool = F
         await cursor.execute(_COSTS.format(owner="" if all_users else "AND r.owner_user_id = %s"),
                              [since, until, *owner])
         costs = _cost_summary(await cursor.fetchall(), gap)
+        timings = await paired_timings(cursor, since, until, None if all_users else actor)
     elapsed = counts.pop("mean_us")
     decisions, recommendations = counts["decisions"], counts["recommendations"]
     return {
@@ -110,5 +112,5 @@ async def business_value(storage, actor: str, hours: int, *, all_users: bool = F
         "meanOrderSeconds": float(elapsed) / 1_000_000 if elapsed is not None else None,
         "adoptionRate": counts["adopted"] / recommendations if recommendations else None,
         "interventionRate": counts["interventions"] / decisions if decisions else None,
-        "modelCosts": costs,
+        "modelCosts": costs, "timingComparison": timings,
     }

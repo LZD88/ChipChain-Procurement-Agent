@@ -2,14 +2,16 @@
 import json
 from datetime import datetime,timezone,timedelta
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from agent.authorization import TIMING_IMPORT
+from agent.procurement_timings import TimingConflict, TimingImport, import_timings
 from agent.diagnostics import FIRST_ANSWER_TARGETS
 from agent.business_value import business_value
 from agent.cost_analysis import cost_analysis, cost_requests
 from agent.usage_budgets import BudgetRule, daily_budgets, set_budget
 from fastapi import Header
 from agent.mysql_storage import mysql_storage
-from api_view.auth import require_user
+from api_view.auth import require_user, require_same_origin_request
 
 router = APIRouter(prefix="/diagnostics")
 FIRST_ANSWER = "CAST(JSON_UNQUOTE(JSON_EXTRACT(summary_json,'$.firstAnswerSeconds')) AS DOUBLE)"
@@ -22,7 +24,31 @@ async def procurement_value(response: Response, actor: str = Depends(require_use
     response.headers["Cache-Control"] = "no-store"
     if all_users and not await mysql_storage.has_capability(actor, "diagnostics:view"):
         raise HTTPException(403, "未开通跨用户请求诊断权限")
-    return await business_value(mysql_storage, actor, hours, all_users=all_users)
+    result = await business_value(mysql_storage, actor, hours, all_users=all_users)
+    result["canImportTimings"] = await mysql_storage.has_capability(actor, TIMING_IMPORT)
+    return result
+
+
+@router.post("/business-value/import", dependencies=[Depends(require_same_origin_request)])
+async def import_procurement_timings(request: Request, response: Response, actor: str = Depends(require_user)):
+    headers = {"Cache-Control": "no-store"}
+    response.headers.update(headers)
+    if not await mysql_storage.has_capability(actor, TIMING_IMPORT):
+        raise HTTPException(403, "当前账号没有实测导入权限", headers=headers)
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > 65536:
+            raise HTTPException(413, "每批最多 64 KB", headers=headers)
+        payload.extend(chunk)
+    try:
+        batch = TimingImport.model_validate_json(payload)
+    except ValueError:
+        # Do not echo an invalid line. It may contain information the operator forgot to remove.
+        raise HTTPException(422, "请检查匿名任务编号、操作类型、完成时间和用时，移除多余字段。", headers=headers) from None
+    try:
+        return await import_timings(mysql_storage, actor, batch)
+    except TimingConflict as exc:
+        raise HTTPException(409, str(exc), headers=headers) from None
 
 
 @router.get("/costs")
