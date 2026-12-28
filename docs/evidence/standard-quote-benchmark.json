@@ -1,0 +1,82 @@
+{
+  "measuredAt": "2026-12-26T05:39:45.382540+00:00",
+  "scenario": "standard_quote",
+  "profile": "loopback HTTP + Agent SSE + signed MCP HTTP + Spring ERP + two disposable MySQL schemas",
+  "excluded": [
+    "paid model inference",
+    "sandbox",
+    "external chart provider",
+    "login and warmup from stages"
+  ],
+  "guard": "real NeMo checks with a local response limited to the fixed quote",
+  "percentiles": "nearest rank on verified samples",
+  "stages": [
+    {
+      "concurrency": 1,
+      "peakInFlight": 1,
+      "requests": 100,
+      "verified": 100,
+      "successRate": 1.0,
+      "elapsedSeconds": 20.164,
+      "verifiedPerSecond": 4.959,
+      "firstAnswerMs": {
+        "p50": 156.53,
+        "p95": 194.86,
+        "p99": 261.84
+      },
+      "totalMs": {
+        "p50": 195.44,
+        "p95": 241.03,
+        "p99": 295.09
+      },
+      "failed": {},
+      "guardChecks": 100
+    },
+    {
+      "concurrency": 5,
+      "peakInFlight": 5,
+      "requests": 100,
+      "verified": 100,
+      "successRate": 1.0,
+      "elapsedSeconds": 11.408,
+      "verifiedPerSecond": 8.766,
+      "firstAnswerMs": {
+        "p50": 450.57,
+        "p95": 605.86,
+        "p99": 673.12
+      },
+      "totalMs": {
+        "p50": 546.52,
+        "p95": 754.73,
+        "p99": 842.21
+      },
+      "failed": {},
+      "guardChecks": 100
+    },
+    {
+      "concurrency": 10,
+      "peakInFlight": 10,
+      "requests": 100,
+      "verified": 100,
+      "successRate": 1.0,
+      "elapsedSeconds": 12.659,
+      "verifiedPerSecond": 7.899,
+      "firstAnswerMs": {
+        "p50": 941.44,
+        "p95": 1238.39,
+        "p99": 1305.63
+      },
+      "totalMs": {
+        "p50": 1224.91,
+        "p95": 1591.6,
+        "p99": 1620.39
+      },
+      "failed": {},
+      "guardChecks": 100
+    }
+  ],
+  "loginMs": 898.56,
+  "ordersCreated": 0,
+  "unexpectedCalls": 0,
+  "passed": true
+}
