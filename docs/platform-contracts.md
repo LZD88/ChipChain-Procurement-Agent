@@ -26,6 +26,8 @@ python scripts/verify_contracts.py --agent . --erp ../ChipSupply-Procurement-Pla
 
 ## 行为验证
 
+助手仓的 `platform-integration` 在推送、拉取请求和手动触发时校验当前助手版本与另外三仓的 `main`，构建对应 ERP 并记录四个提交号。GitHub 托管运行器只在回环端口 3307 和 3308 暴露两个临时 MySQL 实例。测试使用独立的随机库和临时角色，覆盖跨进程评测、提示词发布与回滚、耗时导入、比价、订单确认和故障恢复，不需要真实模型密钥。未找到唯一的 ERP 包、用例跳过或任一检查失败都会阻断 `isolated-mysql`。本地原生 MySQL 不需要配置 CI 容器专用的 `ISOLATED_DB_ACCOUNT_HOST`。
+
 | 目录 | 定向命令与验证内容 |
 |---|---|
 | 助手 | `python -m pytest -q src/test/test_platform_contracts.py src/test/test_chat_stream_contract.py` 检查实际 FastAPI 路由归属、主版本冲突、幂等保证缺失和 SDK 二进制传输。使用助手开发依赖，设置 PYTHONPATH 为 src。 |

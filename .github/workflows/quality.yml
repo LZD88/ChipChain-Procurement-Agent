@@ -77,6 +77,7 @@ jobs:
           src/test/test_chat_runs_mysql.py src/test/test_restart_scale_integration.py
           src/test/test_session_pagination.py src/test/test_session_organization.py
           src/test/test_evaluation_repository_mysql.py src/test/test_evaluation_end_to_end_mysql.py
+          src/test/test_guard_concurrency.py src/test/test_rule_contract_runner.py src/test/test_workflow_safety_runner.py
           src/test/test_queue_metrics.py src/test/test_quality_loop.py src/test/test_workbench_analysis.py
           src/test/test_evaluation_trends.py
           src/test/test_investigation_filters.py src/test/test_request_diagnostics.py
@@ -90,17 +91,118 @@ jobs:
           src/test/test_usage_budgets.py src/test/test_slowdown_windows.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py
           src/test/test_standard_quote.py src/test/test_mcp_registration.py
+  platform-integration:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      online:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-disposable-online
+          MYSQL_ROOT_HOST: '%'
+        ports: ['127.0.0.1:3307:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-disposable-online"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+      evaluation:
+        image: mysql:8.0
+        env:
+          MYSQL_ROOT_PASSWORD: ci-disposable-evaluation
+          MYSQL_ROOT_HOST: '%'
+        ports: ['127.0.0.1:3308:3306']
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-disposable-evaluation"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LZD88/ChipSupply-Procurement-Platform
+          ref: main
+          path: peers/erp
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LZD88/ChipSupply-Observability
+          ref: main
+          path: peers/center
+          sparse-checkout: contracts
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: LZD88/DeepAgents-Backend-Lab
+          ref: main
+          path: peers/lab
+          sparse-checkout: contracts
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Check four platform contracts and record revisions
+        run: |
+          for repo in . peers/erp peers/center peers/lab; do
+            echo "$repo $(git -C "$repo" rev-parse HEAD)"
+          done
+          python scripts/verify_contracts.py --erp peers/erp --center peers/center --lab peers/lab
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: maven
+      - name: Build the paired ERP
+        working-directory: peers/erp
+        run: python scripts/run_maven.py -B package -DskipTests
+      - run: python -m pip install -r requirements-dev.txt
+      - name: Verify isolated chat, evaluation, release, orders and time imports
+        env:
+          PYTHONPATH: src:src/test
+          PYTHON_DOTENV_DISABLED: '1'
+          MYSQL_HOST: 127.0.0.1
+          MYSQL_PORT: '3307'
+          MYSQL_USER: root
+          MYSQL_PASSWORD: ci-disposable-online
+          MYSQL_DATABASE: agent_ci
+          ISOLATED_SECOND_PORT: '3308'
+          ISOLATED_SECOND_USER: root
+          ISOLATED_SECOND_PASSWORD: ci-disposable-evaluation
+          ISOLATED_DB_ACCOUNT_HOST: '%'
+          CHIP_PLATFORM_ACCEPTANCE: 'true'
+          DEEPSEEK_API_KEY: ci-placeholder-no-network
+          DEEPSEEK_BASE_URL: http://127.0.0.1:9/v1
+          NACOS_ENABLED: 'false'
+          LANGFUSE_ENABLED: 'false'
+          LLM_GATEWAY_ENABLED: 'false'
+          OTEL_SDK_DISABLED: 'true'
+          NEMO_GUARDRAILS_NO_USAGE_STATS: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          jars=(peers/erp/target/ChipSupplyProcurementPlatform-*.jar)
+          test "${#jars[@]}" -eq 1 && test -s "${jars[0]}" || { echo "Expected one ERP jar"; exit 1; }
+          export CHIP_QUOTE_ERP_JAR="$PWD/${jars[0]}"
+          python -m pytest -q --junitxml=platform-results.xml \
+            src/test/test_independent_evaluation.py src/test/test_release_process.py \
+            src/test/test_procurement_timings.py src/test/test_quote_candidates_erp.py \
+            src/test/test_order_faults.py src/test/test_platform_acceptance.py
+          python -c 'import xml.etree.ElementTree as ET
+          cases = ET.parse("platform-results.xml").findall(".//testcase")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Platform acceptance is empty or skipped")'
   # Keep the existing required check name. A skipped or cancelled job must also block it.
   isolated-mysql:
-    needs: [mysql-regression, dependency-audit]
+    needs: [mysql-regression, dependency-audit, platform-integration]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
-      - name: Require successful regression tests and dependency audit
+      - name: Require successful regression, platform tests and dependency audit
         env:
           REGRESSION: ${{ needs.mysql-regression.result }}
           AUDIT: ${{ needs.dependency-audit.result }}
+          PLATFORM: ${{ needs.platform-integration.result }}
         run: |
-          echo "mysql-regression=$REGRESSION, dependency-audit=$AUDIT"
-          test "$REGRESSION" = success && test "$AUDIT" = success
+          echo "mysql-regression=$REGRESSION, dependency-audit=$AUDIT, platform-integration=$PLATFORM"
+          test "$REGRESSION" = success && test "$AUDIT" = success && test "$PLATFORM" = success
