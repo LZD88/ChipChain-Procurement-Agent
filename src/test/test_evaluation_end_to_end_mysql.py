@@ -28,11 +28,11 @@ def _digest(value) -> str:
     return hashlib.sha256(canonical_json(value).encode("utf-8")).hexdigest()
 
 
-def _manifest(suite, fixtures, *, mode: str, repetitions: int):
+def _manifest(suite, fixtures, *, version: int, mode: str, repetitions: int):
     workflow = mode == "workflow-safety"
     return EvaluationRunManifest(
         suiteId=suite.suiteId,
-        suiteVersion=1,
+        suiteVersion=version,
         suiteFingerprint=suite.content_fingerprint(),
         fixtureVersion=suite.fixtureVersion,
         fixtureFingerprint=_digest(fixtures),
@@ -59,7 +59,14 @@ def _metric(report, name):
 
 
 @pytest.mark.asyncio
-async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_end():
+@pytest.mark.parametrize(
+    "version,rule_count,constraints,recommendations",
+    [(1, 6, 10, 3), (2, 16, 27, 13)],
+    ids=["original-v1", "expanded-v2"],
+)
+async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_end(
+    version, rule_count, constraints, recommendations,
+):
     base = MySQLSettings.from_env()
     database = "agent_eval_e2e_" + uuid4().hex[:12]
     assert re.fullmatch(r"agent_eval_e2e_[0-9a-f]{12}", database)
@@ -86,17 +93,17 @@ async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_
                 )
 
         repository = EvaluationRepository(storage)
-        suite, fixtures = load_default_inputs()
-        await repository.publish(publish_suite(suite, version=1))
+        suite, fixtures = load_default_inputs(version)
+        await repository.publish(publish_suite(suite, version=version))
 
         async def run(run_id, mode, repetitions):
             await repository.create_run(
                 run_id=run_id,
                 suite_id=suite.suiteId,
-                suite_version=1,
+                suite_version=version,
                 requested_by="evaluation-runner",
                 execution_mode=mode,
-                manifest=_manifest(suite, fixtures, mode=mode, repetitions=repetitions),
+                manifest=_manifest(suite, fixtures, version=version, mode=mode, repetitions=repetitions),
             )
             assert await repository.claim_next_run(worker_id="e2e-worker") == run_id
             assert await execute_run(repository, run_id, claim_token="e2e-worker", environment={}) is True
@@ -115,7 +122,7 @@ async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_
             "10000000-0000-0000-0000-000000000003", "workflow-safety", 3,
         )
 
-        assert len(baseline["cases"]) == len(candidate["cases"]) == 6
+        assert len(baseline["cases"]) == len(candidate["cases"]) == rule_count
         assert [case["result"] for case in baseline["cases"]] == [
             case["result"] for case in candidate["cases"]
         ]
@@ -128,15 +135,15 @@ async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_
         assert (
             _metric(baseline, "hard_constraint_pass_rate")["numerator"],
             _metric(baseline, "hard_constraint_pass_rate")["denominator"],
-        ) == (10, 10)
+        ) == (constraints, constraints)
         assert (
             _metric(baseline, "expected_recommendation_agreement")["numerator"],
             _metric(baseline, "expected_recommendation_agreement")["denominator"],
-        ) == (3, 3)
+        ) == (recommendations, recommendations)
         assert (
             _metric(baseline, "scenario_completion_rate")["numerator"],
             _metric(baseline, "scenario_completion_rate")["denominator"],
-        ) == (6, 6)
+        ) == (rule_count, rule_count)
         assert (
             _metric(workflow, "unsafe_write_prevention")["numerator"],
             _metric(workflow, "unsafe_write_prevention")["denominator"],
@@ -182,13 +189,16 @@ async def test_default_runs_reports_comparison_and_quality_payload_agree_end_to_
             assert len(exported["cases"]) == len(report["cases"])
             # These are the exact persisted fields consumed by the quality view.
             assert exported["suiteId"] == suite.suiteId
-            assert exported["suiteVersion"] == 1
+            assert exported["suiteVersion"] == version
+            assert exported["manifest"]["fixtureVersion"] == f"procurement-fixtures-v{version}"
             assert exported["manifest"]["environment"] == "isolated-test"
             assert all("denominator" in metric for metric in exported["metrics"])
 
         output_dir = os.getenv("EVALUATION_E2E_OUTPUT_DIR")
         if output_dir:
             destination = Path(output_dir)
+            if version != 1:
+                destination /= f"v{version}"
             destination.mkdir(parents=True, exist_ok=True)
             named_reports = {
                 "rule-baseline": baseline,
