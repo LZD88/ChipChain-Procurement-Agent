@@ -68,17 +68,27 @@ class EvaluationRepository:
             return None
         return {**row, "suite": _decode(row["suite_json"])}
 
-    async def list_suites(self, *, page: int = 1, size: int = 20):
+    async def list_suites(self, *, page: int = 1, size: int = 20, for_catalog: bool = False):
         if page < 1 or size < 1 or size > 100:
             raise ValueError("invalid evaluation suite pagination")
+        # Historical runs still need their immutable snapshots. Only the picker excludes them.
+        fields = "suite_id,version,owner_user_id,title,content_fingerprint,published_at"
+        where = ""
+        if for_catalog:
+            fields += ",suite_json"
+            where = "WHERE suite_id NOT LIKE 'wb-%%' AND suite_id NOT LIKE 'replay-%%' "
         async with self.storage.cursor() as cur:
             await cur.execute(
-                "SELECT suite_id,version,owner_user_id,title,content_fingerprint,published_at "
-                "FROM evaluation_suite_versions ORDER BY published_at DESC,suite_id,version DESC "
+                f"SELECT {fields} FROM evaluation_suite_versions {where}"
+                "ORDER BY published_at DESC,suite_id,version DESC "
                 "LIMIT %s OFFSET %s",
                 (size, (page - 1) * size),
             )
-            return list(await cur.fetchall())
+            rows = list(await cur.fetchall())
+        if for_catalog:
+            for row in rows:
+                row["suite"] = _decode(row.pop("suite_json"))
+        return rows
 
     async def create_run(self, *, run_id, suite_id, suite_version, requested_by,
                          execution_mode, manifest, now=None):

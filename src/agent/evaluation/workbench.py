@@ -153,11 +153,11 @@ class Workbench:
                           "title": f"{suite.title} · v{version}（{len(suite.scenarios)} 场景）",
                           "modes": ["rule-contract", "workflow-safety"],
                           "scenarios": [s.model_dump() for s in suite.scenarios]})
-        for row in await self.repository.list_suites(size=100):
-            if row["suite_id"].startswith(("wb-", "replay-")) or any(i["suiteId"] == row["suite_id"] and i["version"] == row["version"] for i in items):
+        builtins = {(item["suiteId"], item["version"]) for item in items}
+        for row in await self.repository.list_suites(size=100, for_catalog=True):
+            if (row["suite_id"], row["version"]) in builtins:
                 continue
-            stored = await self.repository.get_suite(row["suite_id"], row["version"])
-            scenarios = stored["suite"]["scenarios"]
+            scenarios = row["suite"]["scenarios"]
             modes = sorted({s["executionMode"] for s in scenarios} - {"prompt-candidate"})
             if modes:
                 items.append({"suiteId": row["suite_id"], "version": row["version"], "title": row["title"], "modes": modes, "scenarios": scenarios})

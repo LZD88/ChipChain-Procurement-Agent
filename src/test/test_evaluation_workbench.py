@@ -11,6 +11,7 @@ from agent.evaluation.workbench import Workbench, TaskRequest, Variant, CaptureR
 from agent.evaluation.repository import EvaluationConflictError
 from agent.evaluation.worker import execute_run
 from agent.evaluation import rule_runner
+from agent.evaluation.schemas import publish_suite
 from agent.prompt_releases.repository import PromptRepository
 from agent.prompt_releases.bundles import builtin_bundle
 from agent.prompt_releases.gates import evaluate_pair
@@ -253,6 +254,24 @@ async def test_online_failure_capture_is_owner_scoped_and_replays_original_quest
     run = await wb.repository.get_run(replay["runId"])
     assert run["execution_mode"] == "experiment"
     assert run["manifest"]["repetitionCount"] == 3
+
+
+@pytest.mark.asyncio
+async def test_catalog_keeps_published_suites_visible_after_snapshot_churn(prompt_db):
+    wb = Workbench(prompt_db)
+    original, _ = rule_runner.load_default_inputs(1)
+    small = original.model_copy(update={"scenarios": original.scenarios[:1]})
+    custom = small.model_copy(update={"suiteId": "site-quote"})
+    await wb.repository.publish(publish_suite(custom, version=3))
+    for index in range(100):
+        prefix = "wb" if index % 2 else "replay"
+        snapshot = small.model_copy(update={"suiteId": f"{prefix}-{index}"})
+        await wb.repository.publish(publish_suite(snapshot, version=1))
+
+    choices = (await wb.catalog())["suites"]
+    assert ("site-quote", 3) in {(item["suiteId"], item["version"]) for item in choices}
+    assert not any(item["suiteId"].startswith(("wb-", "replay-")) for item in choices)
+    assert (await wb.repository.get_suite("replay-0", 1))["suite"]["scenarios"]
 
 
 @pytest.mark.asyncio
