@@ -29,12 +29,14 @@ def second_instance():
 @asynccontextmanager
 async def limited(db, role):
     user, pwd = "it_" + uuid4().hex[:16], secrets.token_urlsafe(22)
-    await grant(db, role, user=user, host="localhost", password=pwd)
+    # MySQL service containers see the runner's bridge address on a loopback port.
+    host = os.getenv("ISOLATED_DB_ACCOUNT_HOST", "localhost")
+    await grant(db, role, user=user, host=host, password=pwd)
     try:
         yield user, pwd
     finally:
         async with db.cursor() as cur:
-            await cur.execute("DROP USER %s@'localhost'", (user,))
+            await cur.execute("DROP USER %s@%s", (user, host))
 
 
 @pytest.mark.asyncio
@@ -108,6 +110,41 @@ async def test_offline_api_shares_session_but_not_lifecycle_or_queue_execution()
                 report = await client.get(origin + "/api/evaluations/runs/" + ids[0])
                 assert report.status_code == 200 and report.headers["Cache-Control"] == "no-store"
                 assert report.json()["cases"][0]["status"] == "PASSED"
+
+
+@pytest.mark.asyncio
+async def test_inbox_prioritizes_owner_and_drains_backlog_without_losing_reviews():
+    from agent.evaluation.online_failures import inbox_backlog, online_failure_page, reject_online_draft
+    from agent.evaluation.storage import bind_evaluation
+    from agent.mysql_storage import ONLINE_DDL_ONLY
+    from api_view.queue_metrics import INBOX_OLDEST, INBOX_PENDING, QueueMetrics
+
+    async with database(MySQLSettings.from_env()) as live, database(second_instance()) as offline:
+        await initialize(offline)
+        async with live.cursor(transaction=True) as cur:
+            for table in ("app_users", "online_failure_inbox"):
+                await cur.execute(ONLINE_DDL_ONLY[table])
+            await cur.execute("INSERT INTO app_users VALUES ('alice','x',NOW()),('bob','x',NOW())")
+            insert = """INSERT INTO online_failure_inbox
+                        VALUES (%s,%s,'thread','{"question":"quote"}',UTC_TIMESTAMP(6)-INTERVAL %s SECOND)"""
+            await cur.executemany(insert, [(str(uuid4()), "alice", 600) for _ in range(1201)])
+            request_id = str(uuid4())
+            await cur.execute(insert, (request_id, "bob", 1))
+        async with bind_evaluation(live, offline.settings, 2) as db:
+            page = await online_failure_page(db, "bob", pending=True)
+            assert [item["request_id"] for item in page["items"]] == [request_id]
+            await reject_online_draft(db, request_id, "bob")
+            # Re-create a lost acknowledgement after a reviewer has already rejected the draft.
+            async with live.cursor(transaction=True) as cur:
+                await cur.execute(insert, (request_id, "bob", 1))
+            sampler = QueueMetrics(db)
+            await sampler.sync_inbox()
+            assert INBOX_PENDING._value.get() == 2 and INBOX_OLDEST._value.get() >= 600
+            await sampler.sync_inbox()
+            assert await inbox_backlog(db) == (0, 0)
+            assert (await online_failure_page(db, "bob", pending=True))["total"] == 0
+            assert (await online_failure_page(db, "bob"))["total"] == 1
+            assert (await online_failure_page(db, "alice"))["total"] == 1201
 
 
 @pytest.mark.asyncio

@@ -66,13 +66,18 @@ def inbox_table(storage):
     return "online_failure_inbox" if getattr(storage, "online_only", False) else "evaluation_online_failures"
 
 
-async def deliver_inbox(db, limit: int = 100) -> int:
+async def deliver_inbox(db, limit: int = 100, *, owner: str | None = None) -> int:
     """Commit the redacted snapshots before acknowledgement. Re-delivery preserves review state."""
+    # Page reads only sync this owner's newest failures. Background delivery stays FIFO.
+    scope = "" if owner is None else "AND owner_user_id=%s"
+    order = "created_at,request_id" if owner is None else "created_at DESC,request_id DESC"
+    args = (limit,) if owner is None else (owner, limit)
     async with db.source.cursor() as cur:
-        await cur.execute("""SELECT request_id,owner_user_id,thread_id,snapshot_json,created_at
-            FROM online_failure_inbox WHERE created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
-            ORDER BY created_at,request_id LIMIT %s""", (limit,))
-        rows = await cur.fetchall()
+        await cur.execute(f"""SELECT request_id,owner_user_id,thread_id,snapshot_json,created_at
+            FROM online_failure_inbox WHERE created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY {scope}
+            ORDER BY {order} LIMIT %s""", args)
+        # Readers and background workers acquire overlapping rows in the same order.
+        rows = sorted(await cur.fetchall(), key=lambda row: row["request_id"])
     if not rows:
         return 0
     async with db.cursor(transaction=True) as cur:
@@ -86,6 +91,28 @@ async def deliver_inbox(db, limit: int = 100) -> int:
     return len(rows)
 
 
+async def drain_inbox(db) -> int:
+    """Cap each pass at four transactions. Only grow a batch when the last was full."""
+    delivered = 0
+    for limit in (100, 200, 400, 500):
+        count = await deliver_inbox(db, limit)
+        delivered += count
+        if count < limit:
+            break
+    return delivered
+
+
+async def inbox_backlog(db) -> tuple[int, int]:
+    async with db.source.cursor() as cur:
+        await cur.execute("""
+            SELECT COUNT(*) AS pending,
+                   COALESCE(GREATEST(0,TIMESTAMPDIFF(SECOND,MIN(created_at),UTC_TIMESTAMP(6))),0) AS oldest
+            FROM online_failure_inbox WHERE created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY
+        """)
+        row = await cur.fetchone()
+    return row["pending"], row["oldest"]
+
+
 async def list_online_failures(storage, actor, *, page=1, size=50, pending=False, q=""):
     result = await online_failure_page(storage, actor, page=page, size=size, pending=pending, q=q)
     return result["items"]
@@ -93,7 +120,7 @@ async def list_online_failures(storage, actor, *, page=1, size=50, pending=False
 
 async def online_failure_page(storage, actor, *, page=1, size=50, pending=False, q=""):
     if hasattr(storage, "source"):
-        await deliver_inbox(storage)
+        await deliver_inbox(storage, owner=actor)
     # Filter before pagination, including interrupted imports that have no captured failure yet.
     where = "o.owner_user_id=%s AND o.created_at>UTC_TIMESTAMP()-INTERVAL 30 DAY"
     args = [actor]
