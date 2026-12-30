@@ -1,0 +1,264 @@
+"""Fixed procurement acceptance using signed MCP tools, real approvals and isolated MySQL + ERP."""
+import os
+import re
+import secrets
+from contextlib import asynccontextmanager
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+import pytest_asyncio
+from fastmcp import Client, FastMCP
+from langchain.agents import create_agent
+from langchain.agents.middleware import HumanInTheLoopMiddleware
+from langchain_core.messages import AIMessage, ToolMessage
+from langchain_mcp_adapters.tools import load_mcp_tools
+from langgraph.types import Command
+
+from agent.decision_replay import replay_policy
+from agent.decision_repository import DecisionRepository
+from agent.invocation_context import NonceReplayGuard
+from agent.middlewares.business_result import BusinessResultMiddleware, parse_business_result
+from agent.mysql_storage import MySQLSettings, MySQLStorage
+from agent.policies.registry import get_replay_policy
+from agent.request_routing import route_request
+from agent.standard_quote import execute_standard_quote
+from agent.tools.scoped_mcp import wrap_signed_mcp_tool
+from api_view.chat_approval import record_hitl_approval_requests, record_hitl_resume_events
+from isolated_erp import database, isolated_erp
+from mcp_server.http_base import AuthenticatedERPClient
+from mcp_server.tools.order_tools import register_order_tools
+from mcp_server.tools.procurement_tools import register_procurement_tools
+from test_prompt_execution import Model
+
+pytestmark = [
+    pytest.mark.asyncio(loop_scope="module"),
+    pytest.mark.skipif(not os.getenv("CHIP_QUOTE_ERP_JAR"), reason="requires paired ERP jar and loopback MySQL"),
+]
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="module")
+async def platform():
+    settings = MySQLSettings.from_env()
+    jar = Path(os.environ["CHIP_QUOTE_ERP_JAR"]).resolve(strict=True)
+    async with database(settings) as db, isolated_erp(jar, settings) as erp:
+        storage = MySQLStorage(db.settings)
+        await storage.initialize()
+        try:
+            async with storage.cursor() as cur:
+                await cur.execute("INSERT INTO app_users VALUES ('alice','test',UTC_TIMESTAMP(6))")
+            async with erp.db.cursor(transaction=True) as cur:
+                await cur.execute("""
+                    INSERT INTO supplier(id,supplier_code,name,credit_rating,status) VALUES
+                    (1,'S1','一厂','A',1),(2,'S2','二厂','A',1),(3,'S3','停供厂','A',2)
+                """)
+                await cur.execute("""
+                    INSERT INTO part(id,part_code,name,model,package_type,purchase_price,supplier_id,lead_time_days)
+                    VALUES (1,'P-1','传感器','AX100','QFN',10,1,10),(2,'P-2','传感器','AX100','QFN',15,2,8),
+                           (3,'P-3','传感器','AX100','QFN',1,3,9),(4,'P-4','传感器','AX1000','SOP',1,2,1)
+                """)
+                await cur.execute("UPDATE part SET specification='3.3 V',temperature_grade='工业级' WHERE id>0")
+                await cur.execute("INSERT INTO inventory(part_id,current_quantity) SELECT id,0 FROM part")
+            options = dict(base_url=erp.url, password=erp.password, trust_env=False, timeout=12)
+            async with (AuthenticatedERPClient(username="ops_user_1", **options) as ops,
+                        AuthenticatedERPClient(username="procurement_agent", **options) as agent):
+                yield storage, erp.db, ops, agent
+        finally:
+            await storage.close()
+
+
+@pytest_asyncio.fixture(loop_scope="module")
+async def scenario(platform, monkeypatch):
+    storage, db, ops, agent = platform
+    thread = "accept-" + secrets.token_hex(6)
+    await storage.register_thread(thread, "alice")
+    monkeypatch.setenv("MCP_INVOCATION_SIGNING_SECRET", secrets.token_hex(32))
+    config = {"configurable": {"thread_id": thread, "user_id": "alice"}}
+
+    @asynccontextmanager
+    async def lifespan(_server):
+        yield {"http_client": agent, "decision_storage": storage, "invocation_replay_guard": NonceReplayGuard()}
+
+    server = FastMCP("procurement-acceptance", lifespan=lifespan)
+    register_procurement_tools(server)
+    register_order_tools(server)
+    async with Client(server) as client:
+        tools = {t.name: wrap_signed_mcp_tool(t) for t in await load_mcp_tools(client.session)
+                 if t.name in {"procurement_compare", "order_create"}}
+        yield storage, db, ops, config, tools
+
+
+async def compare(scenario, term="AX100"):
+    storage, _, _, config, tools = scenario
+    route = route_request(f"标准比价：100片{term}，预算1600元，10天内交付")
+    assert route.mode == "standard_quote"
+    answer = await execute_standard_quote(tools["procurement_compare"], route.quote, config)
+    decision = re.search(r"`(DEC-[A-Za-z0-9_-]+)`", answer).group(1)
+    saved = await DecisionRepository(storage).get_for_owner(decision, "alice")
+    replay = replay_policy(get_replay_policy(saved["policy_version"]).evaluator, saved)
+    assert saved["result"]["candidates"] == replay["candidates"]
+    return saved, answer
+
+
+async def update_part(ops, **changes):
+    original = dict(partCode="P-1", name="传感器", model="AX100", packageType="QFN", category="传感芯片",
+                    purchasePrice=10, supplierId=1, minOrderQuantity=1, leadTimeDays=10,
+                    specification="3.3 V", temperatureGrade="工业级", unit="片")
+    response = await ops.put("/parts/update/1", json={**original, **changes})
+    assert response.status_code == 200 and response.json()["code"] == 200
+
+
+async def test_only_exact_unambiguous_eligible_offers_can_win(scenario):
+    _, _, ops, _, _ = scenario
+    saved, answer = await compare(scenario)
+    result = saved["result"]
+    assert result["recommendedPartId"] == 1 and result["candidates"][0]["totalAmount"] == 1000
+    assert [(c["partId"], c["eligible"]) for c in result["candidates"]] == [(1, True), (2, True), (3, False)]
+    assert "AX100" in answer and "AX1000" not in answer and "P-1" in answer
+    near, _ = await compare(scenario, "AX10")
+    assert near["result"]["recommendedPartId"] is None and near["result"]["hardConstraints"]["requiresPartConfirmation"]
+    try:
+        await update_part(ops, packageType="BGA")
+        ambiguous, options = await compare(scenario)
+        assert ambiguous["result"]["recommendedPartId"] is None
+        assert all(value in options for value in ("P-1", "P-2", "BGA", "QFN"))
+        for term in ("AX100 BGA", "P-1"):
+            distinct, _ = await compare(scenario, term)
+            assert distinct["result"]["recommendedPartId"] == 1
+        await update_part(ops, temperatureGrade="商业级")
+        different_grades, options = await compare(scenario, "AX100 QFN")
+        assert different_grades["result"]["recommendedPartId"] is None
+        assert "工业级" in options and "商业级" in options
+    finally:
+        await update_part(ops)
+
+
+async def order_counts(db):
+    async with db.cursor() as cur:
+        await cur.execute("""
+            SELECT (SELECT COUNT(*) FROM purchase_order) AS orders,
+                   (SELECT COUNT(*) FROM order_detail) AS details,
+                   (SELECT COUNT(*) FROM api_idempotency) AS reservations,
+                   (SELECT COUNT(*) FROM business_event) AS events
+        """)
+        return await cur.fetchone()
+
+
+async def submit(scenario, evidence, *, decision="approve", after_approval=None):
+    storage, db, _, config, tools = scenario
+    repo = DecisionRepository(storage)
+    result = evidence["result"]
+    candidate = result["candidates"][0]
+    assert result["recommendedPartId"] == candidate["partId"] == 1
+    args = {"decision_id": evidence["decision_id"], "policy_version": result["policyVersion"],
+            "order_detail": [{key: candidate[key] for key in ("partId", "quantity", "unitPrice")}]}
+    call = {"name": "order_create", "args": args, "id": evidence["decision_id"]}
+    # Only the model's choice of tool is scripted. The graph, interrupt, approval and write are real.
+    graph = create_agent(
+        Model(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="")]),
+        tools=[tools["order_create"]], checkpointer=storage.checkpointer,
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={"order_create": {"allowed_decisions": ["approve", "reject"]}}),
+                    BusinessResultMiddleware("procurement-order")],
+    )
+    before = await order_counts(db)
+    pending = await graph.ainvoke({"messages": [("user", "按比价结果创建采购订单")]}, config)
+    actions = pending["__interrupt__"][0].value["action_requests"]
+    assert len(actions) == 1 and actions[0]["args"]["decision_id"] == evidence["decision_id"]
+    assert await record_hitl_approval_requests(repo, **config["configurable"], action_requests=actions) == 1
+    assert await repo.get_claim(evidence["decision_id"], "alice") is None and await order_counts(db) == before
+    decisions = [{"type": decision}]
+    await record_hitl_resume_events(repo, **config["configurable"], decisions=decisions)
+    if after_approval:
+        await after_approval()
+    finished = await graph.ainvoke(Command(resume={"decisions": decisions}), config)
+    message = next(m for m in reversed(finished["messages"]) if isinstance(m, ToolMessage))
+    assert message.tool_call_id == call["id"]
+    return args, parse_business_result(message.content), finished["messages"][-1].content
+
+
+async def patch(ops, path):
+    response = await ops.patch(path)
+    assert response.status_code == 200 and response.json()["code"] == 200
+
+
+@pytest.mark.parametrize("change", ["rise", "fall", "suspended", "credit", "supplierId", "minOrderQuantity",
+                                    "leadTimeDays", "packageType", "model", "unit", "temperatureGrade", "specification"])
+async def test_changed_terms_require_reapproval_without_creating_an_order(scenario, change):
+    storage, db, ops, config, tools = scenario
+    patches = {"rise": "/parts/update-price/1?purchasePrice=19",
+               "fall": "/parts/update-price/1?purchasePrice=9.99",
+               "suspended": "/suppliers/update-status/1?status=2",
+               "credit": "/suppliers/update-credit-rating/1?creditRating=B"}
+    replacements = {"supplierId": 2, "minOrderQuantity": 2, "leadTimeDays": 9, "packageType": "BGA",
+                    "model": "AX1000", "unit": "套", "temperatureGrade": "商业级", "specification": "5 V"}
+
+    async def change_terms():
+        if change in patches:
+            await patch(ops, patches[change])
+        else:
+            await update_part(ops, **{change: replacements[change]})
+
+    saved, _ = await compare(scenario)
+    before = await order_counts(db)
+    try:
+        args, result, answer = await submit(scenario, saved, after_approval=change_terms)
+        assert result["errorCode"] == "QUOTE_CHANGED" and result["requiresRequote"]
+        assert "重新比价" in answer
+        repo = DecisionRepository(storage)
+        claim = await repo.get_claim(saved["decision_id"], "alice")
+        assert claim["claim_state"] == "REJECTED" and claim["order_id"] is None
+        events = await repo.events_for_owner(saved["decision_id"], "alice")
+        assert any(e["event_type"] == "REJECTED" and e["payload"]["httpStatus"] == 409 for e in events)
+        assert await order_counts(db) == before
+    finally:
+        if change == "suspended":
+            await patch(ops, "/suppliers/update-status/1?status=1")
+        elif change == "credit":
+            await patch(ops, "/suppliers/update-credit-rating/1?creditRating=A")
+        else:
+            await update_part(ops)
+    retry = parse_business_result(await tools["order_create"].ainvoke(args, config=config))
+    assert retry["requiresRequote"] and await order_counts(db) == before
+
+
+async def test_requote_requires_approval_and_retries_return_the_same_pending_order(scenario):
+    storage, db, ops, config, tools = scenario
+    before = await order_counts(db)
+    original, _ = await compare(scenario)
+    try:
+        _, conflict, _ = await submit(
+            scenario, original, after_approval=lambda: patch(ops, "/parts/update-price/1?purchasePrice=9.99"),
+        )
+        assert conflict["requiresRequote"] and await order_counts(db) == before
+        renewed, _ = await compare(scenario)
+        assert renewed["decision_id"] != original["decision_id"]
+        assert renewed["result"]["candidates"][0]["totalAmount"] == 999
+        args, created, _ = await submit(scenario, renewed)
+        assert created["status"] == 1 and created["totalAmount"] == 999
+        await patch(ops, "/parts/update-price/1?purchasePrice=19")
+        retry = parse_business_result(await tools["order_create"].ainvoke(args, config=config))
+        assert retry["replayed"] and retry["id"] == created["id"] and retry["orderNumber"] == created["orderNumber"]
+        changed = parse_business_result(await tools["order_create"].ainvoke({**args, "remark": "变更申请"}, config=config))
+        assert changed["error"] and "id" not in changed
+        assert await order_counts(db) == {key: value + 1 for key, value in before.items()}
+        async with db.cursor() as cur:
+            await cur.execute("SELECT part_id,quantity,unit_price FROM order_detail WHERE order_id=%s", (created["id"],))
+            assert list(await cur.fetchall()) == [{"part_id": 1, "quantity": 100, "unit_price": Decimal("9.99")}]
+        events = await DecisionRepository(storage).events_for_owner(renewed["decision_id"], "alice")
+        for action in ("APPROVED", "ERP_DISPATCHED", "SUCCEEDED"):
+            assert sum(event["event_type"] == action for event in events) == 1
+    finally:
+        await update_part(ops)
+
+
+async def test_declining_an_order_leaves_no_order_or_reservation(scenario):
+    storage, db, _, _, _ = scenario
+    before = await order_counts(db)
+    saved, _ = await compare(scenario)
+    await submit(scenario, saved, decision="reject")
+    assert await order_counts(db) == before
+    repo = DecisionRepository(storage)
+    assert await repo.get_claim(saved["decision_id"], "alice") is None
+    events = await repo.events_for_owner(saved["decision_id"], "alice")
+    assert any(event["event_type"] == "REJECTED" for event in events)
+    assert not any(event["event_type"] == "ERP_DISPATCHED" for event in events)

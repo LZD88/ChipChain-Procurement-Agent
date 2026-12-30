@@ -91,6 +91,8 @@ jobs:
           src/test/test_usage_budgets.py src/test/test_slowdown_windows.py
           src/test/test_request_classifier.py src/test/test_agent_preparation.py
           src/test/test_standard_quote.py src/test/test_mcp_registration.py
+          src/test/test_quote_part_match.py src/test/test_quote_ranking.py src/test/test_policy_equivalence.py
+          src/test/test_procurement_compare.py src/test/test_durable_order.py src/test/test_order_reconciliation.py
   platform-integration:
     runs-on: ubuntu-latest
     timeout-minutes: 25
@@ -186,7 +188,8 @@ jobs:
           python -m pytest -q --junitxml=platform-results.xml \
             src/test/test_independent_evaluation.py src/test/test_release_process.py \
             src/test/test_procurement_timings.py src/test/test_quote_candidates_erp.py \
-            src/test/test_order_faults.py src/test/test_platform_acceptance.py
+            src/test/test_order_faults.py src/test/test_platform_acceptance.py \
+            src/test/test_procurement_acceptance.py src/test/test_chat_restart.py
           python -c 'import xml.etree.ElementTree as ET
           cases = ET.parse("platform-results.xml").findall(".//testcase")
           if not cases or any(case.find("skipped") is not None for case in cases):
