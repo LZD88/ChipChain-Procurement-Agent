@@ -4,7 +4,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 from contextlib import AsyncExitStack
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
@@ -25,6 +25,8 @@ sys.path[:0] = [str(SRC), str(SRC / "test")]
 from isolated_chat import seed_erp
 from isolated_erp import MySQLSettings, database, erp_instance
 from isolated_rabbit import isolated_broker
+from mcp_server.tools.order_tools import _approved_quote
+from mcp_server.tools.procurement_tools import DECISION_TTL_SECONDS, _load_quote_candidates, compare_candidates
 
 
 async def eventually(probe, *, seconds=60):
@@ -36,11 +38,21 @@ async def eventually(probe, *, seconds=60):
             await asyncio.sleep(.75)
 
 
-async def order(client, key, *, replay=False):
+async def fixture_quote(client):
+    source = await _load_quote_candidates(client, "P-1")
+    result = compare_candidates(part_name="P-1", quantity=10, **source.model_dump())
+    if result["recommendedPartId"] != 1 or result["candidates"][0]["unitPrice"] != 1:
+        raise RuntimeError("Unexpected delivery fixture quote")
+    expires = datetime.now(timezone.utc) + timedelta(seconds=DECISION_TTL_SECONDS)
+    return _approved_quote(result["candidates"][0], expires)
+
+
+async def order(client, key, *, quote=None, replay=False):
+    if quote is None:
+        quote = await fixture_quote(client)
+    detail = {name: quote[name] for name in ("partId", "quantity", "unitPrice")}
     r = await client.post("/orders/create", headers={"Idempotency-Key": key, "X-Request-Id": str(uuid4())},
-                          json={"orderNumber": "PO-" + key, "orderDetail": [
-                              {"partId": 1, "quantity": 10, "unitPrice": 1},
-                          ]})
+                          json={"orderNumber": "PO-" + key, "orderDetail": [detail], "quote": quote})
     r.raise_for_status()
     result = r.json()
     if (result.get("code") != 200 or r.headers.get("Idempotency-Replayed") != str(replay).lower()
@@ -154,8 +166,9 @@ async def exercise(db, broker, clients, seconds, interval):
               "intervalSeconds": interval, "instances": len(clients), "ordersPerInstance": [0, 0]}
     print("Two ERP consumers ready. Starting delivery clock.", flush=True)
     keys = [uuid4().hex[:20] for _ in clients]
-    ids = await asyncio.gather(*(order(client, key) for client, key in zip(clients, keys)))
-    if len(set(ids)) != 2 or await order(clients[1], keys[0], replay=True) != ids[0]:
+    quote = await fixture_quote(clients[0])
+    ids = await asyncio.gather(*(order(client, key, quote=quote) for client, key in zip(clients, keys)))
+    if len(set(ids)) != 2 or await order(clients[1], keys[0], quote=quote, replay=True) != ids[0]:
         raise RuntimeError("Cross-instance idempotency failed")
     report["ordersPerInstance"] = [1, 1]
     await eventually(lambda: delivered(db, 2))

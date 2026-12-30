@@ -16,6 +16,7 @@ from agent.decision_repository import (
     DecisionUnavailableError,
 )
 from agent.invocation_context import verify_invocation
+from agent.policies.part_match import SPEC_FIELDS
 from agent.policies.procurement import POLICY_VERSION
 
 from typing import Optional, List
@@ -32,6 +33,7 @@ class AuthorizedOrderClaim:
     claim_token: str
     idempotency_key: str
     evidence: dict
+    quote: dict | None = None
 
 
 def _positive_decimal(value) -> Optional[Decimal]:
@@ -88,12 +90,12 @@ def validate_order_evidence(
     current = _utc_naive(now or datetime.now(timezone.utc))
     expires_at = evidence.get("expires_at")
     if not isinstance(expires_at, datetime) or _utc_naive(expires_at) <= current:
-        raise OrderDecisionValidationError("采购决策已过期，请重新比价")
+        raise OrderDecisionValidationError("采购决策已过期，请重新比价并确认")
 
     result = evidence.get("result") or {}
-    if (evidence.get("policy_version") != policy_version
+    if (policy_version != POLICY_VERSION or evidence.get("policy_version") != policy_version
             or result.get("policyVersion") != policy_version):
-        raise OrderDecisionValidationError("采购决策规则版本不匹配")
+        raise OrderDecisionValidationError("采购决策规则版本不匹配，请重新比价并确认")
     if len(order_detail) != 1:
         raise OrderDecisionValidationError("订单明细与采购决策证据不一致")
 
@@ -120,6 +122,17 @@ def validate_order_evidence(
     return recommended
 
 
+def _approved_quote(recommended: dict, expires_at: datetime) -> dict:
+    """Bind the ERP write to the approved recommendation, never to fields from a tool argument."""
+    fields = (
+        "partId", "partCode", "partName", *SPEC_FIELDS, "supplierId", "supplierName", "creditRating", "minOrderQuantity",
+        "leadTimeDays", "quantity", "unitPrice",
+    )
+    expiry = _utc_naive(expires_at).replace(tzinfo=timezone.utc)
+    return {**{field: recommended.get(field) for field in fields},
+            "expiresAtEpochMs": int(expiry.timestamp() * 1000)}
+
+
 async def authorize_order_from_evidence(
     repository: DecisionRepository,
     *,
@@ -134,12 +147,13 @@ async def authorize_order_from_evidence(
     """Verify owner-scoped evidence, then atomically claim it before ERP dispatch."""
     current = _utc_naive(now or datetime.now(timezone.utc))
     evidence = await repository.get_for_owner(decision_id, owner_user_id)
-    validate_order_evidence(
+    recommended = validate_order_evidence(
         evidence,
         policy_version=policy_version,
         order_detail=order_detail,
         now=current,
     )
+    quote = _approved_quote(recommended, evidence["expires_at"])
     token = claim_token or secrets.token_hex(32)
     idempotency_key = _idempotency_key(decision_id, order_detail, expected_delivery_date)
     await repository.claim(
@@ -154,6 +168,7 @@ async def authorize_order_from_evidence(
         claim_token=token,
         idempotency_key=idempotency_key,
         evidence=evidence,
+        quote=quote,
     )
 
 
@@ -195,6 +210,14 @@ async def _reconciliation_result(
     }
 
 
+def _quote_rejection(payload: dict) -> dict:
+    data = payload.get("data")
+    code = data.get("reason") if isinstance(data, dict) else None
+    if code in ("QUOTE_REQUIRED", "QUOTE_CHANGED", "QUOTE_EXPIRED"):
+        return {"errorCode": code, "requiresRequote": True}
+    return {}
+
+
 async def dispatch_claimed_order(
     repository: DecisionRepository,
     http_client,
@@ -206,6 +229,7 @@ async def dispatch_claimed_order(
     trace_id: str,
 ) -> dict:
     """Dispatch a claimed order and persist an unambiguous lifecycle outcome."""
+    request_data = {**request_data, "quote": authorization.quote}
     order_number = request_data["orderNumber"]
     audit_request_id = _erp_audit_request_id(authorization.idempotency_key)
     await repository.append_event(
@@ -271,6 +295,7 @@ async def dispatch_claimed_order(
     api_code = payload.get("code")
     if response.status_code >= 400 or api_code != 200:
         message = payload.get("message") or f"HTTP {response.status_code}"
+        rejection = _quote_rejection(payload)
         await repository.resolve_claim(
             decision_id,
             owner_user_id,
@@ -280,12 +305,13 @@ async def dispatch_claimed_order(
             trace_id=resolved_trace,
             outcome={
                 "idempotencyOutcome": "REJECTED",
+                **rejection,
                 "httpStatus": response.status_code,
                 "apiCode": api_code,
                 "message": str(message),
             },
         )
-        return {"error": f"API error: code={api_code}, message={message}"}
+        return {"error": str(message) if rejection else f"API error: code={api_code}, message={message}", **rejection}
 
     data = payload.get("data")
     if (not isinstance(data, dict)
@@ -320,6 +346,34 @@ async def dispatch_claimed_order(
     return data
 
 
+async def _resolved_order(
+    repository: DecisionRepository, owner: str, decision_id: str, *, order_number: str | None,
+    details: list[dict], expected_delivery_date: str | None, remark: str,
+) -> dict | None:
+    """Only an identical, owner-scoped completed request can reuse the original order."""
+    claim = await repository.get_claim(decision_id, owner)
+    if not claim:
+        return None
+    if claim["claim_state"] == "REJECTED":
+        return {"error": "该订单申请已被拒绝，请重新比价并确认。", "requiresRequote": True}
+    if claim["claim_state"] != "SUCCEEDED":
+        return None
+    key = _idempotency_key(decision_id, details, expected_delivery_date)
+    events = await repository.events_for_owner(decision_id, owner)
+    original = _dispatch_payload(events, key).get("orderRequest") or {}
+    if (key != claim["idempotency_key"] or not claim["order_id"] or not claim["order_number"]
+            or order_number not in (None, claim["order_number"])
+            or original.get("orderNumber") != claim["order_number"] or original.get("remark") != remark):
+        return {"error": "该决策已建单，不能更改原申请。请核对原单。"}
+    return {"id": claim["order_id"], "orderNumber": claim["order_number"], "replayed": True}
+
+
+def _dispatch_payload(events: list[dict], key: str) -> dict:
+    return next((event["payload"] for event in reversed(events)
+                 if event.get("event_type") == "ERP_DISPATCHED"
+                 and (event.get("payload") or {}).get("idempotencyKey") == key), {})
+
+
 async def reconcile_ambiguous_order(
     repository: DecisionRepository,
     http_client,
@@ -338,15 +392,7 @@ async def reconcile_ambiguous_order(
         raise OrderDecisionValidationError("采购决策没有待协调的订单结果")
 
     events = await repository.events_for_owner(decision_id, owner_user_id)
-    dispatch_event = next(
-        (
-            event for event in reversed(events)
-            if event.get("event_type") == "ERP_DISPATCHED"
-            and (event.get("payload") or {}).get("idempotencyKey") == claim.get("idempotency_key")
-        ),
-        None,
-    )
-    dispatch_payload = (dispatch_event or {}).get("payload") or {}
+    dispatch_payload = _dispatch_payload(events, claim["idempotency_key"])
     order_request = dispatch_payload.get("orderRequest")
     order_number = claim.get("order_number") or dispatch_payload.get("orderNumber")
     trace_id = claim.get("trace_id") or dispatch_payload.get("traceId")
@@ -463,6 +509,7 @@ async def reconcile_ambiguous_order(
             }
         if retry_response.status_code >= 400 or retry_payload.get("code") != 200:
             message = retry_payload.get("message") or f"HTTP {retry_response.status_code}"
+            rejection = _quote_rejection(retry_payload)
             await repository.resolve_claim(
                 decision_id,
                 owner_user_id,
@@ -472,10 +519,11 @@ async def reconcile_ambiguous_order(
                 trace_id=resolved_trace,
                 outcome={
                     "idempotencyOutcome": "RECONCILIATION_RETRY_REJECTED",
+                    **rejection,
                     "message": str(message),
                 },
             )
-            return {"error": f"协调重试被 ERP 拒绝: {message}", "reconciled": True}
+            return {"error": f"协调重试被 ERP 拒绝: {message}", "reconciled": True, **rejection}
 
         order = retry_payload.get("data") or {}
         if not isinstance(order.get("id"), int) or order.get("orderNumber") != order_number:
@@ -576,8 +624,6 @@ def register_order_tools(mcp: FastMCP):
 
         if not decision_id or not decision_id.startswith("DEC-"):
             return {"error": "创建订单必须携带 procurement_compare 返回的有效 decision_id"}
-        if policy_version != POLICY_VERSION:
-            return {"error": "采购规则已更新，请重新比价并确认后再下单"}
         if not order_detail:
             return {"error": "订单至少需要一项物料明细"}
         allowed_detail_fields = {"partId", "quantity", "unitPrice", "remark"}
@@ -587,11 +633,21 @@ def register_order_tools(mcp: FastMCP):
             if not isinstance(detail.get("partId"), int) or not isinstance(detail.get("quantity"), int) \
                     or detail["quantity"] <= 0 or _positive_decimal(detail.get("unitPrice")) is None:
                 return {"error": "订单明细必须包含有效的 partId、正整数 quantity 和正数 unitPrice"}
-        deterministic_order_number = _deterministic_order_number(decision_id)
-        if order_number is not None and order_number != deterministic_order_number:
-            return {"error": "订单编号由决策确定，不允许改写"}
+        audit_remark = f"decisionId={decision_id}; policyVersion={policy_version}"
+        order_remark = f"{audit_remark}; {remark}" if remark else audit_remark
         repository = DecisionRepository(lifespan.get("decision_storage"))
         try:
+            previous = await _resolved_order(
+                repository, identity["sub"], decision_id, order_number=order_number,
+                details=order_detail, expected_delivery_date=expected_delivery_date, remark=order_remark,
+            )
+            if previous is not None:
+                return previous
+            if policy_version != POLICY_VERSION:
+                return {"error": "采购规则已更新，请重新比价并确认后再下单", "requiresRequote": True}
+            deterministic_order_number = _deterministic_order_number(decision_id)
+            if order_number is not None and order_number != deterministic_order_number:
+                return {"error": "订单编号由决策确定，不允许改写"}
             authorization = await authorize_order_from_evidence(
                 repository,
                 owner_user_id=identity["sub"],
@@ -603,8 +659,10 @@ def register_order_tools(mcp: FastMCP):
         except DecisionClaimedError:
             return {"error": "采购决策已被认领或用于创建订单，不允许重复使用"}
         except DecisionUnavailableError:
-            return {"error": "采购决策不存在、已过期或不可用，请重新比价"}
-        except (DecisionIntegrityError, OrderDecisionValidationError) as exc:
+            return {"error": "采购决策不存在、已过期或不可用，请重新比价并确认", "requiresRequote": True}
+        except OrderDecisionValidationError as exc:
+            return {"error": str(exc), "requiresRequote": True}
+        except DecisionIntegrityError as exc:
             return {"error": str(exc)}
         except Exception as exc:
             return {"error": f"采购决策校验或认领失败: {exc}"}
@@ -614,8 +672,7 @@ def register_order_tools(mcp: FastMCP):
         request_data["orderNumber"] = deterministic_order_number
         if expected_delivery_date is not None:
             request_data["expectedDeliveryDate"] = expected_delivery_date
-        audit_remark = f"decisionId={decision_id}; policyVersion={policy_version}"
-        request_data["remark"] = f"{audit_remark}; {remark}" if remark else audit_remark
+        request_data["remark"] = order_remark
         if order_detail is not None:
             request_data["orderDetail"] = order_detail
 

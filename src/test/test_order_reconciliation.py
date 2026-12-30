@@ -158,3 +158,21 @@ async def test_processing_lookup_stops_at_configured_bound_without_write():
     assert len(client.get_calls) == 2
     assert client.post_calls == []
     assert repository.resolutions == []
+
+
+@pytest.mark.asyncio
+async def test_retry_after_lost_request_keeps_original_quote_and_stops_on_expiry():
+    repository = ReconciliationRepository()
+    original = {**REQUEST, "quote": {"partId": 7, "unitPrice": 12.3, "expiresAtEpochMs": 123}}
+    repository.events[0]["payload"]["orderRequest"] = original
+    client = ReconciliationClient(lookups=[lookup("ABSENT")], retry_response=FakeResponse(
+        {"code": 409, "data": {"reason": "QUOTE_EXPIRED"}}, status_code=409,
+    ))
+    result = await reconcile_ambiguous_order(
+        repository, client, owner_user_id=OWNER, decision_id=DECISION_ID,
+        retry_if_absent=True, retry_delay_seconds=0,
+    )
+    assert [call["json"] for _, call in client.post_calls] == [original]
+    assert result["requiresRequote"] and result["errorCode"] == "QUOTE_EXPIRED"
+    assert repository.resolutions[0]["state"] == "REJECTED"
+    assert repository.resolutions[0]["outcome"]["errorCode"] == "QUOTE_EXPIRED"

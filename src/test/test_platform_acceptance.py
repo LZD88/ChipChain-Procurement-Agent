@@ -52,7 +52,7 @@ async def test_question_approval_real_erp_storage_reconciliation_and_diagnostic(
             for supplier in SUPPLIERS.values():
                 await cur.execute('INSERT INTO supplier(id,supplier_code,name,credit_rating,status) VALUES(%s,%s,%s,%s,1)',(supplier['id'],'QA-S-'+str(supplier['id']),supplier['name'],supplier['creditRating']))
             for part in PARTS:
-                await cur.execute('INSERT INTO part(id,part_code,name,purchase_price,supplier_id,min_order_quantity,lead_time_days) VALUES(%s,%s,%s,%s,%s,%s,%s)',(part['id'],part['partCode'],part['name'],part['purchasePrice'],part['supplierId'],part['minOrderQuantity'],part['leadTimeDays']))
+                await cur.execute('INSERT INTO part(id,part_code,name,model,purchase_price,supplier_id,min_order_quantity,lead_time_days) VALUES(%s,%s,%s,%s,%s,%s,%s,%s)',(part['id'],part['partCode'],part['name'],part['model'],part['purchasePrice'],part['supplierId'],part['minOrderQuantity'],part['leadTimeDays']))
                 await cur.execute('INSERT INTO inventory(part_id,current_quantity,safety_stock) VALUES(%s,%s,%s)',(part['id'],INVENTORIES[part['id']]['currentQuantity'],300))
         async with httpx.AsyncClient(base_url=instance.url, timeout=15, trust_env=False) as client:
             login = await client.post('/auth/login', json={'username': 'ops_user_1', 'password': instance.password})

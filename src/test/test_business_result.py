@@ -68,3 +68,12 @@ def test_rejection_ends_with_explicit_non_execution():
         content="User rejected the tool call for `order_create` with id 0. The tool was not executed.")
     result=BusinessResultMiddleware("procurement-order").before_model(state,None)
     assert result["jump_to"]=="end" and "未执行" in result["messages"][0].content
+
+
+def test_changed_quote_finishes_without_another_order_attempt():
+    state = completed("order_create", {"error": "changed", "errorCode": "QUOTE_CHANGED", "requiresRequote": True},
+                      question="创建采购订单")
+    result = BusinessResultMiddleware("procurement-order").before_model(state, None)
+    assert result["jump_to"] == "end"
+    assert "重新比价" in result["messages"][0].content
+    assert not result["messages"][0].tool_calls

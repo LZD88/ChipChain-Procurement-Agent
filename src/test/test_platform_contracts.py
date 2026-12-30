@@ -43,18 +43,19 @@ def test_compatible_additions_pass_but_major_upgrade_and_lost_guarantees_block_r
 
     needs = copy.deepcopy(AGENT["requires"])
     orders = needs["orders.http"]
-    orders.update(version="1.10.0")
+    major, minor, _ = map(int, orders["version"].split("."))
+    orders.update(version=f"{major}.{minor + 1}.0")
     orders["operations"].append("GET /api/orders/statistics")
     erp = manifest("erp", {"orders.http": orders}, {})
     roots = (store("agent", AGENT), store("erp", erp),
              store("center", manifest("center", {}, {k: v for k, v in AGENT["provides"].items() if k.endswith(".http")})),
              store("lab", manifest("lab", {"sandbox.files": needs["sandbox.files"]}, {})))
     assert not verify_contracts(*roots)
-    orders["version"] = "2.0.0"
+    orders["version"] = f"{major + 1}.0.0"
     orders["guarantees"].remove("Idempotency-Key")
     store("erp", erp)
     errors = verify_contracts(*roots)
-    assert any("2.0.0" in issue for issue in errors)
+    assert any(orders["version"] in issue for issue in errors)
     assert any("Idempotency-Key" in issue for issue in errors)
 
 

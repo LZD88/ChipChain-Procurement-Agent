@@ -8,7 +8,6 @@ import json
 import os
 from pathlib import Path
 import re
-import secrets
 import socket
 import subprocess
 import sys
@@ -39,6 +38,7 @@ from mcp_server.tools.order_tools import (
     dispatch_claimed_order,
 )
 from mcp_server.tools.procurement_tools import build_durable_evidence
+from isolated_erp import isolated_erp, process_env
 from test_procurement_compare import INVENTORIES, PARTS, SUPPLIERS
 from test_prompt_execution import Model
 from test_prompt_repository_mysql import prompt_db
@@ -83,27 +83,16 @@ async def wait_for_http(client, process, path, expected, *, timeout):
     raise AssertionError(f"Isolated process exited before serving {path}")
 
 
-@asynccontextmanager
-async def isolated_erp(storage):
-    assert not (PROJECT / ".env").exists(), "Run crash acceptance in an isolated checkout"
-    assert storage.settings.host == "127.0.0.1"
-    jar = ERP_PROJECT / "target/ChipSupplyProcurementPlatform-1.0.0.jar"
-    assert jar.is_file(), "Build the isolated ERP jar first"
-    schema = (ERP_PROJECT / "src/main/resources/db/schema.sql").read_text(encoding="utf-8")
-    async with storage.cursor() as cur:
-        await cur.execute("SELECT DATABASE() AS name")
-        database = (await cur.fetchone())["name"]
-        assert re.fullmatch(r"prompt_test_[a-f0-9]{12}", database)
-        for ddl in re.findall(r"CREATE TABLE IF NOT EXISTS .*?;", schema, re.S):
-            await cur.execute(ddl)
+async def seed_erp(db):
+    async with db.cursor(transaction=True) as cur:
         await cur.executemany(
             "INSERT INTO supplier(id,supplier_code,name,credit_rating,status) VALUES (%s,%s,%s,%s,1)",
             [(row["id"], f"QA-S-{row['id']}", row["name"], row["creditRating"]) for row in SUPPLIERS.values()],
         )
         await cur.executemany(
-            "INSERT INTO part(id,part_code,name,purchase_price,supplier_id,min_order_quantity,lead_time_days) "
-            "VALUES (%s,%s,%s,%s,%s,%s,%s)",
-            [tuple(row[key] for key in ("id", "partCode", "name", "purchasePrice", "supplierId",
+            "INSERT INTO part(id,part_code,name,model,purchase_price,supplier_id,min_order_quantity,lead_time_days) "
+            "VALUES (%s,%s,%s,%s,%s,%s,%s,%s)",
+            [tuple(row[key] for key in ("id", "partCode", "name", "model", "purchasePrice", "supplierId",
                                        "minOrderQuantity", "leadTimeDays")) for row in PARTS],
         )
         await cur.executemany(
@@ -111,39 +100,19 @@ async def isolated_erp(storage):
             [(row["partId"], row["currentQuantity"], row["safetyStock"]) for row in INVENTORIES.values()],
         )
 
-    port = free_port()
-    settings = storage.settings
-    password = secrets.token_urlsafe(24)
-    # Child processes get only the settings needed by their disposable services.
-    process_env = {
-        key: value for key, value in os.environ.items()
-        if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "USERPROFILE", "APPDATA", "LOCALAPPDATA"}
-    }
-    erp_env = dict(
-        process_env,
-        CHIP_DB_URL=f"jdbc:mysql://127.0.0.1:{settings.port}/{database}?useSSL=false&allowPublicKeyRetrieval=true",
-        CHIP_DB_USER=settings.user, CHIP_DB_PASSWORD=settings.password, CHIP_SEED_DATA="false",
-        SERVER_ADDRESS="127.0.0.1", SERVER_PORT=str(port),
-        CHIP_REDIS_HOST="127.0.0.1", CHIP_REDIS_PORT="1",
-        CHIP_RABBITMQ_HOST="127.0.0.1", CHIP_RABBITMQ_PORT="1",
-        CHIP_BOOTSTRAP_PASSWORD=password, CHIP_AGENT_PASSWORD=password, CHIP_JWT_SECRET=secrets.token_hex(32),
-    )
-    agent_env = dict(
-        process_env,
+
+def restart_env(settings, erp):
+    assert settings.host == "127.0.0.1" and re.fullmatch(r"prompt_test_[a-f0-9]{12}", settings.database)
+    return dict(
+        process_env(),
         PYTHONPATH=str(PROJECT / "src"), PYTHONIOENCODING="utf-8", USER="qa-restart",
         MYSQL_HOST="127.0.0.1", MYSQL_PORT=str(settings.port), MYSQL_USER=settings.user,
-        MYSQL_PASSWORD=settings.password, MYSQL_DATABASE=database, MYSQL_AUTO_CREATE_DATABASE="false",
-        JAVA_API_BASE_URL=f"http://127.0.0.1:{port}/api", JAVA_API_USERNAME="procurement_agent", JAVA_API_PASSWORD=password,
+        MYSQL_PASSWORD=settings.password, MYSQL_DATABASE=settings.database, MYSQL_AUTO_CREATE_DATABASE="false",
+        JAVA_API_BASE_URL=erp.url, JAVA_API_USERNAME="procurement_agent", JAVA_API_PASSWORD=erp.password,
         DEEPSEEK_API_KEY="isolated-test", DEEPSEEK_BASE_URL="http://127.0.0.1:1/v1",
         AGENT_PROMPT_RELEASES_ENABLED="false", AGENT_REQUEST_ROUTING_ENABLED="false",
+        NACOS_ENABLED="false", LLM_GATEWAY_ENABLED="false", LANGFUSE_ENABLED="false",
     )
-    java = os.getenv("JAVA_BIN", "D:/codex/jdks/jdk-21.0.13.0.2+1/bin/java.exe")
-    command = [java, "-jar", str(jar), "--management.health.redis.enabled=false",
-               "--management.health.rabbit.enabled=false"]
-    async with isolated_process(command, erp_env, ERP_PROJECT) as process:
-        async with httpx.AsyncClient(base_url=agent_env["JAVA_API_BASE_URL"], timeout=3, trust_env=False) as client:
-            await wait_for_http(client, process, "/auth/me", 401, timeout=75)
-        yield agent_env
 
 
 class PausedAfterCreate(AuthenticatedERPClient):
@@ -250,7 +219,12 @@ async def find_orders(storage):
 @pytest.mark.skipif(os.getenv("CHIP_PLATFORM_ACCEPTANCE") != "true" or (PROJECT / ".env").exists(),
                     reason="opt-in acceptance from an isolated checkout without .env")
 async def test_restart_recovers_committed_erp_order_without_resending(prompt_db):
-    async with isolated_erp(prompt_db) as env:
+    override = os.getenv("CHIP_QUOTE_ERP_JAR")
+    jars = [Path(override)] if override else list((ERP_PROJECT / "target").glob("ChipSupplyProcurementPlatform-*.jar"))
+    assert len(jars) == 1, "Specify one ERP jar with CHIP_QUOTE_ERP_JAR"
+    async with isolated_erp(jars[0], prompt_db.settings) as erp:
+        await seed_erp(erp.db)
+        env = restart_env(prompt_db.settings, erp)
         decision_id = await seed_approval(prompt_db)
         token = str(uuid4())
         expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=5)
@@ -275,7 +249,7 @@ async def test_restart_recovers_committed_erp_order_without_resending(prompt_db)
                 async with browser.stream("POST", approval_path, json=approval_request) as approval:
                     assert approval.status_code == 200
                     async with asyncio.timeout(15):
-                        while not (orders := await find_orders(prompt_db)):
+                        while not (orders := await find_orders(erp.db)):
                             await asyncio.sleep(0.1)
                     assert len(orders) == 1
                     claim = await DecisionRepository(prompt_db).get_claim(decision_id, USER_ID)
@@ -316,7 +290,7 @@ async def test_restart_recovers_committed_erp_order_without_resending(prompt_db)
                 assert resumed["messages"][-1]["content"] == "已继续处理原请求"
                 assert (await browser.get(f"/api/chat-runs/{active_id}")).json()["status"] == "claimed"
 
-        assert await find_orders(prompt_db) == orders
+        assert await find_orders(erp.db) == orders
         repository = DecisionRepository(prompt_db)
         claim = await repository.get_claim(decision_id, USER_ID)
         assert claim["claim_state"] == "SUCCEEDED" and claim["order_id"] == orders[0]["id"]

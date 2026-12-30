@@ -21,7 +21,8 @@ def parse_business_result(content):
 
 def _part_label(row):
     fields = (("型号", "model"), ("制造商", "manufacturer"), ("制造商料号", "manufacturerPartNumber"),
-              ("封装", "packageType"), ("物料编码", "partCode"))
+              ("封装", "packageType"), ("温度等级", "temperatureGrade"), ("规格", "specification"),
+              ("单位", "unit"), ("物料编码", "partCode"))
     return "，".join(f"{label} {row[key]}" for label, key in fields if row.get(key))
 
 
@@ -49,7 +50,7 @@ def comparison_answer(data):
         lines.append("\n请用表中的物料编码重新比价，或提供准确的型号和封装。")
         return "\n".join(lines)
     if chosen:
-        lines.append(f"推荐 {chosen.get('supplierName')} 的 {chosen.get('partName')}，采购 {chosen.get('quantity')} 个，单价 {chosen.get('unitPrice')} 元，货款合计 {chosen.get('totalAmount')} 元，标准交期 {chosen.get('leadTimeDays')} 天。")
+        lines.append(f"推荐 {chosen.get('supplierName')} 的 {chosen.get('partName')}，采购 {chosen.get('quantity')} {chosen.get('unit') or '个'}，单价 {chosen.get('unitPrice')} 元，货款合计 {chosen.get('totalAmount')} 元，标准交期 {chosen.get('leadTimeDays')} 天。")
         if identity := _part_label(chosen):
             lines.append(identity)
         lines.append("该候选通过本次硬约束校验，排序与评分来自规则引擎。")
@@ -96,8 +97,12 @@ class BusinessResultMiddleware(AgentMiddleware):
             data = parse_business_result(last.content)
             if last.status == "error" and isinstance(last.content, str) and last.content.startswith(f"User rejected the tool call for `{name}`"):
                 answer = "人工审批已拒绝，本次订单操作未执行。"
+            elif name == "order_create" and data and data.get("error") and data.get("requiresRequote") is True:
+                answer = "原报价已失效，本次未创建订单。请重新比价并确认最新的物料、价格和供应条件。"
             elif last.status != "error" and data and not data.get("error") and (data.get("orderNumber") or data.get("orderId")):
                 label = "创建" if name == "order_create" else "更新"
+                if data.get("replayed") is True:
+                    label = "创建过，本次返回原单"
                 answer = f"采购单已{label}。订单号：{data.get('orderNumber', data.get('orderId'))}。订单状态以 ERP 返回为准：{data.get('status', '请在订单详情查看')}。"
         if answer is not None:
             return {"messages": [AIMessage(content=answer)], "jump_to": "end"}

@@ -24,11 +24,11 @@ def stored_evidence(*, expires_at=None):
     return {
         "decision_id": "DEC-DURABLE",
         "owner_user_id": "alice",
-        "policy_version": "supplier-score-v1",
+        "policy_version": "supplier-score-v2",
         "expires_at": expires_at or NOW + timedelta(minutes=15),
         "purged_at": None,
         "result": {
-            "policyVersion": "supplier-score-v1",
+            "policyVersion": "supplier-score-v2",
             "recommendedPartId": 7,
             "candidates": [{
                 "partId": 7,
@@ -66,7 +66,7 @@ class FakeRepository:
             self.shared.claimed.add(key)
 
 
-async def authorize(repository, *, detail=None, policy="supplier-score-v1", token="a" * 64):
+async def authorize(repository, *, detail=None, policy="supplier-score-v2", token="a" * 64):
     return await authorize_order_from_evidence(
         repository,
         owner_user_id="alice",
@@ -100,7 +100,7 @@ async def test_tampered_order_fields_are_rejected_before_claim(detail):
 async def test_tampered_policy_and_expired_evidence_are_rejected_before_claim():
     repository = FakeRepository(stored_evidence())
     with pytest.raises(OrderDecisionValidationError, match="规则版本不匹配"):
-        await authorize(repository, policy="supplier-score-v2")
+        await authorize(repository, policy="supplier-score-v1")
     assert repository.shared.claimed == set()
 
     expired = FakeRepository(stored_evidence(expires_at=NOW))
