@@ -59,13 +59,13 @@
       "guarantees": ["session.thread_id", "progress.stage", "prompt_version.version", "token.content", "tool_start.tool_call_id", "tool_args.args", "tool_result.tool_call_id", "tool_end.tool_call_id", "interrupt.interrupt_type", "usage", "error.message", "done"]
     },
     "orders.http": {
-      "version": "2.0.0",
+      "version": "3.0.0",
       "operations": [
         "POST /api/orders/create",
         "GET /api/orders/idempotency/{key}",
         "GET /api/procurement/quote-candidates"
       ],
-      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.2", "agent.quote", "quote-recheck-before-create", "quote-conflict.409"]
+      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.3", "part-quote-revision", "supplier-quote-revision", "agent.quote", "quote-recheck-before-create", "quote-conflict.409"]
     },
     "sandbox.files": {
       "version": "1.0.0",

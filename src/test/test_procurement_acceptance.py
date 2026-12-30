@@ -236,6 +236,25 @@ async def test_changed_terms_require_reapproval_without_creating_an_order(scenar
     assert retry["requiresRequote"] and await order_counts(db) == before
 
 
+async def test_price_reversal_before_first_dispatch_still_invalidates_the_approved_quote(scenario):
+    _, db, ops, _, _ = scenario
+    before = await order_counts(db)
+    original, _ = await compare(scenario)
+
+    async def change_and_restore():
+        try:
+            await patch(ops, "/parts/update-price/1?purchasePrice=19")
+        finally:
+            await patch(ops, "/parts/update-price/1?purchasePrice=10")
+
+    _, result, _ = await submit(scenario, original, after_approval=change_and_restore)
+    assert result["errorCode"] == "QUOTE_CHANGED" and result["requiresRequote"]
+    assert await order_counts(db) == before
+    renewed, _ = await compare(scenario)
+    _, created, _ = await submit(scenario, renewed)
+    assert created["totalAmount"] == 1000 and created["status"] == 1
+
+
 async def test_requote_requires_approval_and_retries_return_the_same_pending_order(scenario):
     storage, db, ops, config, tools = scenario
     before = await order_counts(db)

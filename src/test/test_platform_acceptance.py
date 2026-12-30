@@ -29,7 +29,7 @@ from agent.decision_repository import DecisionRepository,DecisionClaimedError
 from agent.prompt_releases.usage import aggregate_usage
 from agent.prompt_releases.bundles import builtin_bundle
 from agent.policies.procurement import compare_candidates
-from mcp_server.tools.procurement_tools import build_durable_evidence
+from mcp_server.tools.procurement_tools import _load_quote_candidates, build_durable_evidence
 from mcp_server.tools.order_tools import authorize_order_from_evidence,dispatch_claimed_order,_deterministic_order_number
 from api_view.api import chat, history
 
@@ -66,11 +66,13 @@ async def test_question_approval_real_erp_storage_reconciliation_and_diagnostic(
             async with httpx.AsyncClient(base_url=instance.url, headers=agent_headers, timeout=15, trust_env=False) as agent_client:
                 thread='qa-acceptance';await prompt_db.register_thread(thread,'alice')
                 repository=DecisionRepository(prompt_db)
-                comparison=compare_candidates(part_name='六轴惯性传感器',quantity=500,parts=PARTS,suppliers=SUPPLIERS,inventories=INVENTORIES,budget=Decimal('9000'),max_lead_time_days=14)
+                source = (await _load_quote_candidates(agent_client, "六轴惯性传感器")).model_dump()
+                comparison = compare_candidates(part_name="六轴惯性传感器", quantity=500, unit="片",
+                                                budget=Decimal("9000"), max_lead_time_days=14, **source)
                 evidence, returned = build_durable_evidence(
                     identity={"sub": "alice", "thread": thread, "trace": str(uuid4())},
                     request=comparison["request"],
-                    source={"parts": PARTS, "suppliers": SUPPLIERS, "inventories": INVENTORIES},
+                    source=source,
                     result=comparison,
                     now=datetime.now(timezone.utc).replace(tzinfo=None),
                 )

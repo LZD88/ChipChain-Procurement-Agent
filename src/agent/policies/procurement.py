@@ -222,6 +222,11 @@ def _evaluate(
             "supplierName": supplier.get("name"),
             "creditRating": supplier.get("creditRating"),
             "supplierStatus": supplier.get("status"),
+            # Preserve the shape of decisions acquired before revision tracking.
+            **({"partQuoteRevision": part["quoteRevision"]}
+               if not legacy and "quoteRevision" in part else {}),
+            **({"supplierQuoteRevision": supplier["quoteRevision"]}
+               if not legacy and "quoteRevision" in supplier else {}),
             "unitPrice": _number(price),
             "quantity": quantity,
             "totalAmount": _number(total),

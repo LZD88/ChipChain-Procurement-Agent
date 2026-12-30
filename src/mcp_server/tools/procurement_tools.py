@@ -110,7 +110,7 @@ async def _load_quote_candidates(http_client, part_name: str) -> ProcurementSour
             f"ERP API 失败: code={payload.get('code')}, message={payload.get('message')}"
         )
     data = payload["data"]
-    if data.get("orderQuoteVersion") != 2:
+    if data.get("orderQuoteVersion") != 3:
         raise RuntimeError("当前 ERP 无法在建单时复核报价，请核对助手和 ERP 版本。")
     return ProcurementSource(
         parts=data["parts"], suppliers=data["suppliers"], inventories=data["inventories"],

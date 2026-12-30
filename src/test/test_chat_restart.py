@@ -37,7 +37,7 @@ from mcp_server.tools.order_tools import (
     authorize_order_from_evidence,
     dispatch_claimed_order,
 )
-from mcp_server.tools.procurement_tools import build_durable_evidence
+from mcp_server.tools.procurement_tools import _load_quote_candidates, build_durable_evidence
 from isolated_erp import isolated_erp, process_env
 from test_procurement_compare import INVENTORIES, PARTS, SUPPLIERS
 from test_prompt_execution import Model
@@ -195,9 +195,11 @@ def install_fixture_graph(erp, *, restarting):
     chat.agent_loader.get_agent_for_user = prepare
 
 
-async def seed_approval(storage):
+async def seed_approval(storage, erp):
     await storage.register_thread(THREAD_ID, USER_ID)
-    source = {"parts": PARTS, "suppliers": SUPPLIERS, "inventories": INVENTORIES}
+    async with AuthenticatedERPClient(base_url=erp.url, username="procurement_agent", password=erp.password,
+                                      trust_env=False, timeout=12) as client:
+        source = (await _load_quote_candidates(client, "六轴惯性传感器")).model_dump()
     result = compare_candidates(
         part_name="六轴惯性传感器", quantity=500, budget=Decimal("9000"), max_lead_time_days=14, **source,
     )
@@ -225,7 +227,7 @@ async def test_restart_recovers_committed_erp_order_without_resending(prompt_db)
     async with isolated_erp(jars[0], prompt_db.settings) as erp:
         await seed_erp(erp.db)
         env = restart_env(prompt_db.settings, erp)
-        decision_id = await seed_approval(prompt_db)
+        decision_id = await seed_approval(prompt_db, erp)
         token = str(uuid4())
         expires_at = datetime.now(timezone.utc).replace(tzinfo=None) + timedelta(minutes=5)
         await prompt_db.create_auth_session(auth.token_hash(token), USER_ID, expires_at)

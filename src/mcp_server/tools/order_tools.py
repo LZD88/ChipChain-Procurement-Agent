@@ -126,7 +126,7 @@ def _approved_quote(recommended: dict, expires_at: datetime) -> dict:
     """Bind the ERP write to the approved recommendation, never to fields from a tool argument."""
     fields = (
         "partId", "partCode", "partName", *SPEC_FIELDS, "supplierId", "supplierName", "creditRating", "minOrderQuantity",
-        "leadTimeDays", "quantity", "unitPrice",
+        "leadTimeDays", "quantity", "unitPrice", "partQuoteRevision", "supplierQuoteRevision",
     )
     expiry = _utc_naive(expires_at).replace(tzinfo=timezone.utc)
     return {**{field: recommended.get(field) for field in fields},
