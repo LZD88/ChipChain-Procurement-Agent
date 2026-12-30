@@ -13,7 +13,7 @@ python scripts/verify_contracts.py --agent . --erp ../ChipSupply-Procurement-Pla
 | 协议 | 提供方与调用方 | 关键行为 |
 |---|---|---|
 | `chat.sse` | 助手 API → 助手网页 | 发问与恢复都使用 POST。新会话先通知会话编号。工具增量按调用编号归属。审批中断后沿用会话恢复。错误与结束分开处理。 |
-| `orders.http` | ERP → 助手的 MCP 工具 | 相同幂等键和订单内容只建单一次。丢失响应时先按键查询 ABSENT、PROCESSING、COMPLETED，找到已完成记录后校对订单编号与 ID。 |
+| `orders.http` | ERP → 助手的 MCP 工具 | 2.0.0 要求候选响应携带 `orderQuoteVersion=2`。Agent 首次建单必须携带原报价，ERP 在事务内复核，冲突返回 409。相同幂等键和订单内容只建单一次。丢失响应时先按键查询 ABSENT、PROCESSING、COMPLETED，已完成的重复请求仍返回原单。详见[采购验收](procurement-acceptance.md)。 |
 | `evaluation.http` | 独立评测 API → 中心 | 评测写请求保留会话、来源校验头和幂等键。队列任务返回 202 和 runId。评测不可用时禁止把写入切回聊天。 |
 | `diagnostics.http` | 助手 API → 中心 | 1.1.0 增加 GET /api/diagnostics/business-value。分母为零时比率为空，已知费用分币种返回。诊断使用原登录态和 no-store。跨用户统计需要 diagnostics:view。 |
 | `sandbox.files` | 后端实验室的参考行为 → 助手沙箱适配器 | 同步参考方法对应助手的异步方法。绝对路径、无效相对路径、按输入顺序逐项返回，二进制与空文件保持原样。线上助手不调用实验室服务。 |
