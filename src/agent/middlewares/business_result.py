@@ -47,7 +47,12 @@ def comparison_answer(data):
                   "| 物料 | 型号与规格 | 供应商 |", "|---|---|---|"]
         lines.extend(_table_row([row.get("partName"), _part_label(row), row.get("supplierName")])
                      for row in rows)
-        lines.append("\n请用表中的物料编码重新比价，或提供准确的型号和封装。")
+        requested = (data.get("request") or {}).get("unit")
+        if requested and any(row.get("unit") != requested for row in rows):
+            lines.append(f"\n你要求按「{requested}」采购，部分物料的计量单位不同或未提供。"
+                         "请确认物料编码、单位和数量后重新比价，系统不会自动换算。")
+        else:
+            lines.append("\n请用表中的物料编码重新比价，或提供准确的型号和封装。")
         return "\n".join(lines)
     if chosen:
         lines.append(f"推荐 {chosen.get('supplierName')} 的 {chosen.get('partName')}，采购 {chosen.get('quantity')} {chosen.get('unit') or '个'}，单价 {chosen.get('unitPrice')} 元，货款合计 {chosen.get('totalAmount')} 元，标准交期 {chosen.get('leadTimeDays')} 天。")

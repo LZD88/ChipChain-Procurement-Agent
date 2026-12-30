@@ -14,6 +14,7 @@ def replay_policy(evaluator, evidence: dict[str, Any]) -> dict[str, Any]:
     return evaluator(
         part_name=request["partName"],
         quantity=request["quantity"],
+        **({"unit": request["unit"]} if "unit" in request else {}),
         budget=parse_decimal(request.get("budget")),
         max_lead_time_days=request.get("maxLeadTimeDays"),
         parts=source.get("parts", []),

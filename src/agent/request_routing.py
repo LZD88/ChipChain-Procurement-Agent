@@ -19,6 +19,7 @@ class StandardQuote:
     quantity: int
     budget: Decimal
     max_lead_time_days: int
+    unit: str | None = None
 
 
 @dataclass(frozen=True)
@@ -66,7 +67,7 @@ _DOMAIN = re.compile(r"库存|供应商|物料|零部件|订单|交期|单价|�
 _FOLLOWUP = re.compile(r"(?:请)?(?:继续|接着做|接着来|照上面做|按上面做|就这么办|按你说的做)[吧啊呀]?[!！?？。.\s]*")
 _STANDARD_QUOTE = re.compile(
     r"(?:请|帮我)?\s*(?:标准比价|比价)\s*:?\s*"
-    r"(?P<quantity>[1-9][0-9]{0,7})\s*(?:片|个|件|颗)\s*"
+    r"(?P<quantity>[1-9][0-9]{0,7})\s*(?P<unit>片|个|件|颗|套)\s*"
     r"(?P<part>[\w .()+-]{1,64}?)\s*[,;]\s*"
     r"预算\s*:?\s*(?P<budget>[0-9]{1,10}(?:\.[0-9]{1,2})?)\s*元\s*[,;]\s*"
     r"(?:要求\s*)?(?:交期\s*:?\s*)?(?P<days>[1-9][0-9]{0,2})\s*天"
@@ -103,7 +104,7 @@ def route_request(message: str, *, enabled: bool = True, resume: bool = False) -
         part = quote["part"].strip()
         budget = Decimal(quote["budget"])
         if part and any(char.isalnum() for char in part) and not _COMPLEX.search(part) and budget > 0:
-            fields = StandardQuote(part, int(quote["quantity"]), budget, int(quote["days"]))
+            fields = StandardQuote(part, int(quote["quantity"]), budget, int(quote["days"]), quote["unit"])
             return RequestRoute("standard_quote", "standard_quote", fields)
     if _COMPLEX.search(text):
         return RequestRoute("sandbox", "complex")

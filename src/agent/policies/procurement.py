@@ -33,6 +33,7 @@ class ProcurementRequest(BaseModel):
     quantity: int
     budget: Decimal | None = None
     max_lead_time_days: int | None = None
+    unit: str | None = Field(default=None, min_length=1, max_length=20)
 
 
 class ProcurementSource(BaseModel):
@@ -136,7 +137,11 @@ def evaluate_supplier_score_v2(
     request: ProcurementRequest,
     source: ProcurementSource,
 ) -> ProcurementDecision:
-    return _evaluate(request, source, match_parts(request.part_name, source.parts), POLICY_VERSION)
+    match = match_parts(request.part_name, source.parts)
+    if request.unit is not None and any(part.get("unit") != request.unit for part in match.parts):
+        # Never infer a conversion ratio or reinterpret the requested quantity.
+        match = PartMatch(match.parts, True)
+    return _evaluate(request, source, match, POLICY_VERSION)
 
 
 def _evaluate(
@@ -160,7 +165,10 @@ def _evaluate(
     offers = [_check_offer(request, source, part) for part in match.parts]
     if match.needs_confirmation:
         for offer in offers:
-            offer.rejected.append("物料规格待确认")
+            if request.unit is not None and offer.part.get("unit") != request.unit:
+                offer.rejected.append("计量单位不一致")
+            else:
+                offer.rejected.append("物料规格待确认")
     # Rejected offers remain visible in the evidence, but never set v2 benchmarks.
     reference = offers if legacy else [offer for offer in offers if not offer.rejected]
     min_price = min((row.price for row in reference if row.price is not None and row.price > 0), default=None)
@@ -260,6 +268,7 @@ def _evaluate(
     request_payload = {
         "partName": part_name.strip(),
         "quantity": quantity,
+        **({"unit": request.unit} if not legacy and request.unit is not None else {}),
         "budget": _number(budget),
         "maxLeadTimeDays": max_lead_time_days,
     }
@@ -310,10 +319,12 @@ def compare_candidates(
     inventories: dict[int, dict],
     budget: Decimal | None = None,
     max_lead_time_days: int | None = None,
+    unit: str | None = None,
 ) -> dict[str, Any]:
     request = ProcurementRequest(
         part_name=part_name,
         quantity=quantity,
+        unit=unit.strip() if unit is not None else None,
         budget=budget,
         max_lead_time_days=max_lead_time_days,
     )

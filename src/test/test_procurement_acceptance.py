@@ -88,9 +88,9 @@ async def scenario(platform, monkeypatch):
         yield storage, db, ops, config, tools
 
 
-async def compare(scenario, term="AX100"):
+async def compare(scenario, term="AX100", *, unit="片"):
     storage, _, _, config, tools = scenario
-    route = route_request(f"标准比价：100片{term}，预算1600元，10天内交付")
+    route = route_request(f"标准比价：100{unit}{term}，预算1600元，10天内交付")
     assert route.mode == "standard_quote"
     answer = await execute_standard_quote(tools["procurement_compare"], route.quote, config)
     decision = re.search(r"`(DEC-[A-Za-z0-9_-]+)`", answer).group(1)
@@ -129,6 +129,21 @@ async def test_only_exact_unambiguous_eligible_offers_can_win(scenario):
         different_grades, options = await compare(scenario, "AX100 QFN")
         assert different_grades["result"]["recommendedPartId"] is None
         assert "工业级" in options and "商业级" in options
+    finally:
+        await update_part(ops)
+
+
+async def test_requested_pieces_cannot_be_silently_replaced_with_sets(scenario):
+    _, _, ops, _, _ = scenario
+    try:
+        await update_part(ops, unit="套")
+        saved, answer = await compare(scenario, "P-1")
+        assert saved["request"]["unit"] == "片"
+        assert saved["result"]["recommendedPartId"] is None
+        assert saved["result"]["hardConstraints"]["requiresPartConfirmation"]
+        assert "片" in answer and "套" in answer
+        confirmed, _ = await compare(scenario, "P-1", unit="套")
+        assert confirmed["result"]["recommendedPartId"] == 1
     finally:
         await update_part(ops)
 

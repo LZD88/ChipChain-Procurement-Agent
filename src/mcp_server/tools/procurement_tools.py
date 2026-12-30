@@ -124,11 +124,13 @@ def register_procurement_tools(mcp: FastMCP) -> None:
         quantity: int,
         budget: Optional[float] = None,
         max_lead_time_days: Optional[int] = None,
+        unit: Optional[str] = None,
         invocation_envelope: dict | None = None,
         ctx: Context = None,
     ) -> dict:
         """使用固定版本规则进行供应商比价和推荐，并返回可审计决策ID。
 
+        用户明确说了计量单位时务必原样传入 unit，不得换算或丢弃。
         AI 只能解释本工具结果，不得自行改写分数、淘汰原因或推荐候选。若
         recommendedPartId 为空，表示没有候选通过预算、交期、MOQ 与供应商状态等
         硬约束，此时不得创建订单。
@@ -145,6 +147,7 @@ def register_procurement_tools(mcp: FastMCP) -> None:
             result = compare_candidates(
                 part_name=part_name,
                 quantity=quantity,
+                unit=unit,
                 budget=parse_decimal(budget),
                 max_lead_time_days=max_lead_time_days,
                 **source,

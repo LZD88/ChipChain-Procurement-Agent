@@ -16,7 +16,7 @@ SECRET_KEY = re.compile(
 FORBIDDEN_EVIDENCE_KEYS = {
     "messages", "chat", "conversation", "chain_of_thought", "reasoning", "hidden_reasoning",
 }
-REQUEST_FIELDS = {"partName", "quantity", "budget", "maxLeadTimeDays"}
+REQUEST_FIELDS = {"partName", "quantity", "unit", "budget", "maxLeadTimeDays"}
 PART_FIELDS = {
     "id", "partCode", "name", "model", "purchasePrice", "supplierId",
     "minOrderQuantity", "leadTimeDays", "manufacturer", "manufacturerPartNumber", "packageType",

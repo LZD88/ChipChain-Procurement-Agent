@@ -27,6 +27,7 @@ async def execute_standard_quote(tool, quote: StandardQuote, config: RunnableCon
                 content = await tool.ainvoke({
                     "part_name": quote.part_name,
                     "quantity": quote.quantity,
+                    "unit": quote.unit,
                     "budget": float(quote.budget),
                     "max_lead_time_days": quote.max_lead_time_days,
                 }, config=config)

@@ -19,7 +19,8 @@ QUESTION = "标准比价：500片六轴惯性传感器，预算9000.50元，14�
 
 
 def test_quote_fields_and_routing_bounds():
-    assert route_request(QUESTION).quote == StandardQuote("六轴惯性传感器", 500, Decimal("9000.50"), 14)
+    assert route_request(QUESTION).quote == StandardQuote("六轴惯性传感器", 500, Decimal("9000.50"), 14, "片")
+    assert route_request(QUESTION.replace("500片", "500套")).quote.unit == "套"
     for other in (
         QUESTION + "；然后创建订单",
         QUESTION + "（另外生成文件）",
@@ -36,6 +37,7 @@ def test_quote_fields_and_routing_bounds():
 class CompareArgs(BaseModel):
     part_name: str
     quantity: int
+    unit: str
     budget: float
     max_lead_time_days: int
     invocation_envelope: dict
@@ -82,7 +84,7 @@ async def test_standard_quote_stream_only_invokes_signed_comparison(monkeypatch,
 
     assert len(calls) == 1
     assert {key: value for key, value in calls[0].items() if key != "invocation_envelope"} == {
-        "part_name": "六轴惯性传感器", "quantity": 500, "budget": 9000.50, "max_lead_time_days": 14,
+        "part_name": "六轴惯性传感器", "quantity": 500, "unit": "片", "budget": 9000.50, "max_lead_time_days": 14,
     }
     assert diagnostic.route == "standard_quote"
     assert events[0]["type"] == "session"
