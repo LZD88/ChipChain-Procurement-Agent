@@ -19,6 +19,18 @@ def parse_business_result(content):
     return result if isinstance(result, dict) else None
 
 
+def _part_label(row):
+    fields = (("型号", "model"), ("制造商", "manufacturer"), ("制造商料号", "manufacturerPartNumber"),
+              ("封装", "packageType"), ("物料编码", "partCode"))
+    return "，".join(f"{label} {row[key]}" for label, key in fields if row.get(key))
+
+
+def _table_row(values):
+    cells = (str(v if v is not None else "未提供").replace("|", "／").replace("\n", " ").replace("\r", " ")
+             for v in values)
+    return "| " + " | ".join(cells) + " |"
+
+
 def comparison_answer(data):
     if not isinstance(data.get("candidates"), list) or "recommendedPartId" not in data:
         return None
@@ -27,16 +39,27 @@ def comparison_answer(data):
     if data["recommendedPartId"] is not None and chosen is None:
         return None  # Inconsistent evidence must be handled as an error, not success.
     lines = ["规则引擎比价结果："]
+    if (data.get("hardConstraints") or {}).get("requiresPartConfirmation"):
+        if chosen:
+            return None
+        lines += ["请先确认物料。以下是搜索结果，尚未推荐或下单。", "",
+                  "| 物料 | 型号与规格 | 供应商 |", "|---|---|---|"]
+        lines.extend(_table_row([row.get("partName"), _part_label(row), row.get("supplierName")])
+                     for row in rows)
+        lines.append("\n请用表中的物料编码重新比价，或提供准确的型号和封装。")
+        return "\n".join(lines)
     if chosen:
         lines.append(f"推荐 {chosen.get('supplierName')} 的 {chosen.get('partName')}，采购 {chosen.get('quantity')} 个，单价 {chosen.get('unitPrice')} 元，货款合计 {chosen.get('totalAmount')} 元，标准交期 {chosen.get('leadTimeDays')} 天。")
+        if identity := _part_label(chosen):
+            lines.append(identity)
         lines.append("该候选通过本次硬约束校验，排序与评分来自规则引擎。")
     else:
         lines.append("没有候选满足全部硬约束，当前不推荐下单。")
-    lines += ["", "| 供应商 | 单价（元） | 总价（元） | 交期（天） | 规则得分 | 校验结果 |", "|---|---:|---:|---:|---:|---|"]
+    lines += ["", "| 供应商 | 物料编码 | 单价（元） | 总价（元） | 交期（天） | 规则得分 | 校验结果 |", "|---|---|---:|---:|---:|---:|---|"]
     for row in rows:
         reason = "；".join(row.get("rejectedReasons", [])) or ("通过" if row.get("eligible") else "未通过")
-        values = [row.get("supplierName"), row.get("unitPrice"), row.get("totalAmount"), row.get("leadTimeDays"), row.get("totalScore"), reason]
-        lines.append("| " + " | ".join(str(v if v is not None else "未提供").replace("|", "／").replace("\n", " ") for v in values) + " |")
+        values = [row.get("supplierName"), row.get("partCode"), row.get("unitPrice"), row.get("totalAmount"), row.get("leadTimeDays"), row.get("totalScore"), reason]
+        lines.append(_table_row(values))
     if chosen:
         inventory = chosen.get("inventory") or {}
         lines.append(f"\n推荐物料当前库存：{inventory.get('currentQuantity', '未提供')}；安全库存：{inventory.get('safetyStock', '未提供')}。")

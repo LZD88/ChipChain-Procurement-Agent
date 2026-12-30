@@ -19,7 +19,8 @@ FORBIDDEN_EVIDENCE_KEYS = {
 REQUEST_FIELDS = {"partName", "quantity", "budget", "maxLeadTimeDays"}
 PART_FIELDS = {
     "id", "partCode", "name", "model", "purchasePrice", "supplierId",
-    "minOrderQuantity", "leadTimeDays",
+    "minOrderQuantity", "leadTimeDays", "manufacturer", "manufacturerPartNumber", "packageType",
+    "temperatureGrade", "specification", "unit",
 }
 SUPPLIER_FIELDS = {"id", "name", "creditRating", "status"}
 INVENTORY_FIELDS = {"partId", "currentQuantity", "safetyStock", "warehouseLocation"}
@@ -30,6 +31,7 @@ RESULT_FIELDS = {
 CANDIDATE_FIELDS = {
     "partId", "partCode", "partName", "model", "supplierId", "supplierName", "creditRating",
     "supplierStatus", "unitPrice", "quantity", "totalAmount", "minOrderQuantity", "leadTimeDays",
+    "manufacturer", "manufacturerPartNumber", "packageType", "temperatureGrade", "specification", "unit",
     "inventory", "eligible", "rejectedReasons", "scores", "totalScore", "explanation",
 }
 
