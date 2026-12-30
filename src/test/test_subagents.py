@@ -79,7 +79,7 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
         return result
 
     def make_tool(self, name):
-        if name in {"procurement_compare", "order_create"}:
+        if name in {"procurement_compare", "order_create", "order_update"}:
             def execute(invocation_envelope: dict) -> str:
                 self.executed.append(name)
                 return "操作成功"
@@ -118,7 +118,7 @@ class SubagentTests(unittest.IsolatedAsyncioTestCase):
             bound = {tool.name: tool for tool in subagent["tools"]}
             self.assertFalse(any(name.endswith("_debug") for name in bound))
             for name in bound.keys() & self.tools.keys():
-                if name in {"procurement_compare", "order_create"}:
+                if name in {"procurement_compare", "order_create", "order_update"}:
                     self.assertIsNot(bound[name], self.tools[name])
                     self.assertNotIn("invocation_envelope", bound[name].tool_call_schema.model_fields)
                 else:

@@ -28,6 +28,7 @@ _DECISIONS = """
         LEFT JOIN procurement_decision_claims c
           ON c.decision_id = d.decision_id AND c.owner_user_id = d.owner_user_id
          AND c.claim_state = 'SUCCEEDED' AND c.order_id > 0
+         AND c.idempotency_key NOT LIKE 'agent-update:%%'
          AND c.resolved_at >= d.created_at AND c.resolved_at < %s
         LEFT JOIN procurement_decision_events s
           ON s.decision_id = d.decision_id AND s.owner_user_id = d.owner_user_id

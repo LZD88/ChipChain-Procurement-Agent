@@ -332,6 +332,24 @@ class DecisionRepository:
             )
             return await cur.fetchone()
 
+    async def original_order(self, owner_user_id: str, order_id: int) -> dict | None:
+        """Anchor edits to a successful creation, never to a later amendment or a model remark."""
+        async with self.storage.cursor() as cur:
+            await cur.execute(
+                "SELECT decision_id,order_number,resolved_at FROM procurement_decision_claims "
+                "WHERE owner_user_id=%s AND order_id=%s AND claim_state='SUCCEEDED' "
+                "AND idempotency_key LIKE 'agent-order:%%' LIMIT 2",
+                (owner_user_id, order_id),
+            )
+            rows = await cur.fetchall()
+        if len(rows) != 1 or not rows[0]["order_number"] or not rows[0]["resolved_at"]:
+            return None
+        row = rows[0]
+        evidence = await self.get_for_owner(row["decision_id"], owner_user_id)
+        if not evidence or evidence["purged_at"] is not None:
+            return None
+        return {**row, "budget": evidence["request"].get("budget")}
+
     async def list_for_owner(self, owner_user_id: str, *, page: int = 1, size: int = 20):
         if page < 1 or size < 1 or size > MAX_PAGE_SIZE:
             raise ValueError("invalid decision page")
@@ -514,10 +532,11 @@ class DecisionRepository:
                 "AND resolved.owner_user_id=req.owner_user_id "
                 "AND resolved.event_key=CONCAT('approval-resolution:',"
                 "SUBSTRING(req.event_key,CHAR_LENGTH('approval-request:')+1)) "
-                "WHERE d.thread_id=%s AND req.owner_user_id=%s "
+                "WHERE req.owner_user_id=%s AND req.payload_json->>'$.threadId'=%s "
+                "AND (d.thread_id=%s OR req.payload_json->>'$.action'='order_update') "
                 "AND req.event_type='APPROVAL_REQUESTED' AND resolved.event_id IS NULL "
                 "ORDER BY req.event_id ASC LIMIT %s",
-                (thread_id, owner_user_id, limit),
+                (owner_user_id, thread_id, thread_id, limit),
             )
             rows = await cur.fetchall()
         return [{**row, "payload": _decode(row.get("payload_json"))} for row in rows]

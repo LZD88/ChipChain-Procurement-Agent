@@ -4,25 +4,51 @@ import hashlib
 import json
 
 from agent.decision_repository import DecisionRepository
+from agent.order_amendment import amendment_digest, amendment_problem
 
 
-def approval_action_identity(action: dict, thread_id: str, index: int) -> dict | None:
-    if action.get("name") != "order_create":
+def approval_action_identity(action: dict, thread_id: str, index: int, *, interrupt_id: str | None = None) -> dict | None:
+    if action.get("name") not in {"order_create", "order_update"}:
         return None
     arguments = action.get("args") or action.get("arguments") or {}
     if not isinstance(arguments, dict):
         return None
     decision_id = arguments.get("decision_id") or arguments.get("decisionId")
-    if not isinstance(decision_id, str) or not decision_id.startswith("DEC-"):
+    amendment = action["name"] == "order_update"
+    binding = {}
+    if amendment:
+        if type(arguments.get("order_id")) is not int or arguments["order_id"] <= 0:
+            return None
+        binding = {"amendmentDigest": amendment_digest(arguments), "interrupt": interrupt_id}
+        if arguments.get("order_detail") is None:
+            decision_id = None  # Resolve the existing order from the authenticated account below.
+    if not (amendment and decision_id is None) and (
+            not isinstance(decision_id, str) or not decision_id.startswith("DEC-")):
         return None
     identity = json.dumps(
-        {"thread": thread_id, "index": index, "action": action.get("id"), "decision": decision_id},
+        {"thread": thread_id, "index": index, "action": action.get("id"), "decision": decision_id, **binding},
         ensure_ascii=False,
         sort_keys=True,
         separators=(",", ":"),
     )
     approval_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()[:32]
-    return {"approval_id": approval_id, "decision_id": decision_id}
+    return {"approval_id": approval_id, "decision_id": decision_id, **binding}
+
+
+def _order_summary(evidence: dict, original: dict | None, args: dict) -> dict:
+    result = evidence.get("result") or {}
+    candidate = next((c for c in result.get("candidates", [])
+                      if c.get("eligible") and c.get("partId") == result.get("recommendedPartId")), {})
+    summary = {field: candidate.get(field) for field in
+               ("partName", "partCode", "unit", "supplierName", "leadTimeDays", "totalScore", "partId", "quantity", "unitPrice")}
+    summary["budget"] = original["budget"] if original else (evidence.get("request") or {}).get("budget")
+    summary["decisionId"] = evidence["decision_id"]
+    summary["policyVersion"] = evidence.get("policy_version")
+    if original:
+        summary["orderNumber"] = original["order_number"]
+        if args.get("order_detail") is not None:
+            summary["blockedReason"] = amendment_problem(original, evidence, candidate)
+    return summary
 
 
 async def record_hitl_approval_requests(
@@ -32,18 +58,28 @@ async def record_hitl_approval_requests(
     user_id: str,
     action_requests: list[dict],
     prompt_metadata: dict | None = None,
+    interrupt_id: str | None = None,
 ) -> int:
     """Persist owner-scoped approval requests before exposing the approval UI."""
     recorded = 0
     for index, action in enumerate(action_requests):
-        approval = approval_action_identity(action, thread_id, index)
+        approval = approval_action_identity(action, thread_id, index, interrupt_id=interrupt_id)
         if approval is None:
             continue
-        evidence = await repository.get_for_owner(approval["decision_id"], user_id)
-        if evidence is None or evidence.get("thread_id") != thread_id:
+        args = action.get("args") or action.get("arguments") or {}
+        original = None
+        if action["name"] == "order_update":
+            original = await repository.original_order(user_id, args["order_id"])
+            if not original:
+                raise RuntimeError("无法核对当前用户的原订单，请在 ERP 核对。")
+        decision_id = approval["decision_id"] or original["decision_id"]
+        evidence = await repository.get_for_owner(decision_id, user_id)
+        if not evidence or (approval["decision_id"] and evidence.get("thread_id") != thread_id):
             raise RuntimeError("订单审批引用的采购决策不属于当前会话")
+        summary = _order_summary(evidence, original, args)
+        action["orderSummary"] = summary
         await repository.append_event(
-            approval["decision_id"],
+            decision_id,
             user_id,
             "APPROVAL_REQUESTED",
             actor_user_id=user_id,
@@ -51,7 +87,9 @@ async def record_hitl_approval_requests(
             payload={
                 "approvalRequestId": approval["approval_id"],
                 "threadId": thread_id,
-                "action": "order_create",
+                "action": action["name"],
+                "orderSummary": summary,
+                **({"amendmentDigest": approval["amendmentDigest"]} if original else {}),
                 **(prompt_metadata or {}),
             },
         )
@@ -89,7 +127,8 @@ async def record_hitl_resume_events(
                 "approvalRequestId": approval_id,
                 "threadId": thread_id,
                 "decision": decision_type,
-                **{key: value for key, value in (approval.get("payload") or {}).items() if key in {"promptVersion", "promptFingerprint", "promptReleaseRevision"}},
+                **{key: value for key, value in (approval.get("payload") or {}).items()
+                   if key in {"action", "amendmentDigest", "promptVersion", "promptFingerprint", "promptReleaseRevision"}},
             },
         )
         if not appended:

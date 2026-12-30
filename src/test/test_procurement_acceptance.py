@@ -84,13 +84,13 @@ async def scenario(platform, monkeypatch):
     register_order_tools(server)
     async with Client(server) as client:
         tools = {t.name: wrap_signed_mcp_tool(t) for t in await load_mcp_tools(client.session)
-                 if t.name in {"procurement_compare", "order_create"}}
+                 if t.name in {"procurement_compare", "order_create", "order_update"}}
         yield storage, db, ops, config, tools
 
 
-async def compare(scenario, term="AX100", *, unit="片"):
+async def compare(scenario, term="AX100", *, unit="片", quantity=100, budget=1600):
     storage, _, _, config, tools = scenario
-    route = route_request(f"标准比价：100{unit}{term}，预算1600元，10天内交付")
+    route = route_request(f"标准比价：{quantity}{unit}{term}，预算{budget}元，10天内交付")
     assert route.mode == "standard_quote"
     answer = await execute_standard_quote(tools["procurement_compare"], route.quote, config)
     decision = re.search(r"`(DEC-[A-Za-z0-9_-]+)`", answer).group(1)
@@ -159,28 +159,45 @@ async def order_counts(db):
         return await cur.fetchone()
 
 
-async def submit(scenario, evidence, *, decision="approve", after_approval=None):
-    storage, db, _, config, tools = scenario
-    repo = DecisionRepository(storage)
+def quoted_details(evidence):
     result = evidence["result"]
     candidate = result["candidates"][0]
-    assert result["recommendedPartId"] == candidate["partId"] == 1
-    args = {"decision_id": evidence["decision_id"], "policy_version": result["policyVersion"],
+    assert result["recommendedPartId"] == candidate["partId"] and candidate["eligible"]
+    return {"decision_id": evidence["decision_id"], "policy_version": result["policyVersion"],
             "order_detail": [{key: candidate[key] for key in ("partId", "quantity", "unitPrice")}]}
-    call = {"name": "order_create", "args": args, "id": evidence["decision_id"]}
+
+
+async def submit(scenario, evidence, *, decision="approve", after_approval=None):
+    args = quoted_details(evidence)
+    summary, result, answer = await approve_action(scenario, "order_create", args, decision, after_approval)
+    assert summary["decisionId"] == evidence["decision_id"]
+    assert summary["unit"] == evidence["result"]["candidates"][0]["unit"]
+    return args, result, answer
+
+
+async def approve_action(scenario, name, args, decision="approve", after_approval=None):
+    storage, db, _, config, tools = scenario
+    repo = DecisionRepository(storage)
+    call = {"name": name, "args": args, "id": secrets.token_hex(8)}
     # Only the model's choice of tool is scripted. The graph, interrupt, approval and write are real.
     graph = create_agent(
         Model(responses=[AIMessage(content="", tool_calls=[call]), AIMessage(content="")]),
-        tools=[tools["order_create"]], checkpointer=storage.checkpointer,
-        middleware=[HumanInTheLoopMiddleware(interrupt_on={"order_create": {"allowed_decisions": ["approve", "reject"]}}),
+        tools=[tools[name]], checkpointer=storage.checkpointer,
+        middleware=[HumanInTheLoopMiddleware(interrupt_on={name: {"allowed_decisions": ["approve", "reject"]}}),
                     BusinessResultMiddleware("procurement-order")],
     )
     before = await order_counts(db)
-    pending = await graph.ainvoke({"messages": [("user", "按比价结果创建采购订单")]}, config)
-    actions = pending["__interrupt__"][0].value["action_requests"]
-    assert len(actions) == 1 and actions[0]["args"]["decision_id"] == evidence["decision_id"]
-    assert await record_hitl_approval_requests(repo, **config["configurable"], action_requests=actions) == 1
-    assert await repo.get_claim(evidence["decision_id"], "alice") is None and await order_counts(db) == before
+    question = "按比价结果创建采购订单" if name == "order_create" else "请修改原采购订单"
+    pending = await graph.ainvoke({"messages": [("user", question)]}, config)
+    interrupt = pending["__interrupt__"][0]
+    actions = [dict(action) for action in interrupt.value["action_requests"]]
+    assert len(actions) == 1 and actions[0]["name"] == name
+    assert await record_hitl_approval_requests(
+        repo, **config["configurable"], action_requests=actions, interrupt_id=interrupt.id,
+    ) == 1
+    if name == "order_create":
+        assert await repo.get_claim(args["decision_id"], "alice") is None
+    assert await order_counts(db) == before
     decisions = [{"type": decision}]
     await record_hitl_resume_events(repo, **config["configurable"], decisions=decisions)
     if after_approval:
@@ -188,7 +205,7 @@ async def submit(scenario, evidence, *, decision="approve", after_approval=None)
     finished = await graph.ainvoke(Command(resume={"decisions": decisions}), config)
     message = next(m for m in reversed(finished["messages"]) if isinstance(m, ToolMessage))
     assert message.tool_call_id == call["id"]
-    return args, parse_business_result(message.content), finished["messages"][-1].content
+    return actions[0]["orderSummary"], parse_business_result(message.content), finished["messages"][-1].content
 
 
 async def patch(ops, path):
@@ -296,3 +313,34 @@ async def test_declining_an_order_leaves_no_order_or_reservation(scenario):
     events = await repo.events_for_owner(saved["decision_id"], "alice")
     assert any(event["event_type"] == "REJECTED" for event in events)
     assert not any(event["event_type"] == "ERP_DISPATCHED" for event in events)
+
+
+async def test_approved_quantity_change_cannot_raise_the_creation_budget(scenario):
+    storage, db, _, config, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    before = await order_counts(db)
+
+    # Even an approval sent outside the UI cannot make the larger quote's budget authoritative.
+    expensive, _ = await compare(scenario, quantity=200, budget=3000)
+    change = {"order_id": order["id"], **quoted_details(expensive)}
+    card, denied, _ = await approve_action(scenario, "order_update", change)
+    assert card["budget"] == 1600 and card["blockedReason"] and denied["requiresRequote"]
+    assert await DecisionRepository(storage).get_claim(expensive["decision_id"], "alice") is None
+    assert await order_counts(db) == before
+    async with db.cursor() as cur:
+        await cur.execute("SELECT total_amount FROM purchase_order WHERE id=%s", (order["id"],))
+        assert (await cur.fetchone())["total_amount"] == 1000
+
+    exact, _ = await compare(scenario, quantity=160)
+    change = {"order_id": order["id"], **quoted_details(exact)}
+    card, updated, _ = await approve_action(scenario, "order_update", change)
+    assert card["orderNumber"] == order["orderNumber"] and not card["blockedReason"]
+    assert updated["id"] == order["id"] and updated["status"] == 1 and updated["totalAmount"] == 1600
+    replay = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
+    assert replay["replayed"] and replay["id"] == order["id"]
+    assert await order_counts(db) == {**before, "events": before["events"] + 1,
+                                      "reservations": before["reservations"] + 1}
+    async with db.cursor() as cur:
+        await cur.execute("SELECT quantity FROM order_detail WHERE order_id=%s", (order["id"],))
+        assert list(await cur.fetchall()) == [{"quantity": 160}]

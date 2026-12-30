@@ -252,7 +252,9 @@ async def _pending_interrupt_data(thread_id: str, user_id: str, *, storage=None)
         return None
     expected = []
     for index, action in enumerate(actions):
-        approval = approval_action_identity(action, thread_id, index) if isinstance(action, dict) else None
+        approval = approval_action_identity(
+            action, thread_id, index, interrupt_id=getattr(interrupts[0], "id", None),
+        ) if isinstance(action, dict) else None
         if approval is None:
             return None
         expected.append((approval["decision_id"], approval["approval_id"]))
@@ -261,10 +263,15 @@ async def _pending_interrupt_data(thread_id: str, user_id: str, *, storage=None)
     )
     # Use the same approval order as the resume endpoint. Historical or resolved
     # approval records must not drive the current checkpoint's actions.
-    if expected != [(row["decision_id"], row["payload"].get("approvalRequestId")) for row in pending]:
+    if len(expected) != len(pending):
         return None
+    display = []
+    for action, (decision, key), row in zip(actions, expected, pending, strict=True):
+        if (decision and decision != row["decision_id"]) or key != row["payload"].get("approvalRequestId"):
+            return None
+        display.append({**action, "orderSummary": row["payload"].get("orderSummary") or {}})
     return {
-        **event, "interrupt_type": "hitl_approval", "action_requests": actions,
+        **event, "interrupt_type": "hitl_approval", "action_requests": display,
         "review_configs": value.get("review_configs", []),
     }
 

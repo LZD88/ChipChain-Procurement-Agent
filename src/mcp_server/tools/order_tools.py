@@ -16,6 +16,7 @@ from agent.decision_repository import (
     DecisionUnavailableError,
 )
 from agent.invocation_context import verify_invocation
+from agent.order_amendment import amendment_digest, amendment_problem, approved_amendment
 from agent.policies.part_match import SPEC_FIELDS
 from agent.policies.procurement import POLICY_VERSION
 
@@ -143,6 +144,8 @@ async def authorize_order_from_evidence(
     expected_delivery_date: Optional[str] = None,
     now: datetime | None = None,
     claim_token: str | None = None,
+    original: dict | None = None,
+    thread_id: str | None = None,
 ) -> AuthorizedOrderClaim:
     """Verify owner-scoped evidence, then atomically claim it before ERP dispatch."""
     current = _utc_naive(now or datetime.now(timezone.utc))
@@ -154,8 +157,16 @@ async def authorize_order_from_evidence(
         now=current,
     )
     quote = _approved_quote(recommended, evidence["expires_at"])
+    quote.update(decisionId=decision_id, budget=(evidence.get("request") or {}).get("budget"))
     token = claim_token or secrets.token_hex(32)
     idempotency_key = _idempotency_key(decision_id, order_detail, expected_delivery_date)
+    if original is not None:
+        if evidence.get("thread_id") != thread_id:
+            raise OrderDecisionValidationError("请在当前会话为原订单重新比价并审批。")
+        if problem := amendment_problem(original, evidence, recommended):
+            raise OrderDecisionValidationError(problem)
+        quote["originalDecisionId"] = original["decision_id"]
+        idempotency_key = "agent-update:" + decision_id
     await repository.claim(
         decision_id,
         owner_user_id,
@@ -213,9 +224,25 @@ async def _reconciliation_result(
 def _quote_rejection(payload: dict) -> dict:
     data = payload.get("data")
     code = data.get("reason") if isinstance(data, dict) else None
-    if code in ("QUOTE_REQUIRED", "QUOTE_CHANGED", "QUOTE_EXPIRED"):
+    if code in ("QUOTE_REQUIRED", "QUOTE_CHANGED", "QUOTE_EXPIRED", "ORIGINAL_BUDGET_EXCEEDED", "ORIGINAL_ORDER_REQUIRED"):
         return {"errorCode": code, "requiresRequote": True}
     return {}
+
+
+async def _send_order(client, request: dict, key: str, trace_id: str, audit_id: str):
+    """The persisted operation determines both the first write and an authorized retry."""
+    headers = {"Idempotency-Key": key, "X-Trace-Id": trace_id, "X-Request-Id": audit_id}
+    if key.startswith("agent-update:"):
+        target = request["orderId"]
+        body = {k: v for k, v in request.items() if k not in {"orderId", "orderNumber"}}
+        return await client.put(f"/orders/update/{target}", json=body, headers=headers)
+    return await client.post("/orders/create", json=request, headers=headers)
+
+
+def _matches_order(order, number: str, request: dict) -> bool:
+    return (isinstance(order, dict) and type(order.get("id")) is int and order["id"] > 0
+            and order.get("orderNumber") == number
+            and ("orderId" not in request or request["orderId"] == order["id"]))
 
 
 async def dispatch_claimed_order(
@@ -247,14 +274,8 @@ async def dispatch_claimed_order(
         },
     )
     try:
-        response = await http_client.post(
-            "/orders/create",
-            json=request_data,
-            headers={
-                "Idempotency-Key": authorization.idempotency_key,
-                "X-Trace-Id": trace_id,
-                "X-Request-Id": audit_request_id,
-            },
+        response = await _send_order(
+            http_client, request_data, authorization.idempotency_key, trace_id, audit_request_id,
         )
     except Exception as exc:
         return await _reconciliation_result(
@@ -314,9 +335,7 @@ async def dispatch_claimed_order(
         return {"error": str(message) if rejection else f"API error: code={api_code}, message={message}", **rejection}
 
     data = payload.get("data")
-    if (not isinstance(data, dict)
-            or not isinstance(data.get("id"), int)
-            or data.get("orderNumber") != order_number):
+    if not _matches_order(data, order_number, request_data):
         return await _reconciliation_result(
             repository,
             owner_user_id=owner_user_id,
@@ -339,7 +358,9 @@ async def dispatch_claimed_order(
         trace_id=resolved_trace,
         erp_audit_ref=audit_ref,
         outcome={
-            "idempotencyOutcome": "REPLAYED" if replayed else "CREATED",
+            "idempotencyOutcome": "REPLAYED" if replayed else (
+                "UPDATED" if "orderId" in request_data else "CREATED"
+            ),
             "erpAuditRefStatus": "AVAILABLE" if audit_ref else "PENDING",
         },
     )
@@ -433,7 +454,7 @@ async def reconcile_ambiguous_order(
         status = lookup.get("status")
         if status == "COMPLETED":
             order = lookup.get("order") or {}
-            if not isinstance(order.get("id"), int) or order.get("orderNumber") != order_number:
+            if not _matches_order(order, order_number, order_request):
                 last_error = "ERP 幂等结果与派发订单标识不一致"
                 break
             resolved_trace = _response_trace_id(response, trace_id)
@@ -483,14 +504,8 @@ async def reconcile_ambiguous_order(
             },
         )
         try:
-            retry_response = await http_client.post(
-                "/orders/create",
-                json=order_request,
-                headers={
-                    "Idempotency-Key": idempotency_key,
-                    "X-Trace-Id": trace_id,
-                    "X-Request-Id": audit_request_id,
-                },
+            retry_response = await _send_order(
+                http_client, order_request, idempotency_key, trace_id, audit_request_id,
             )
             retry_payload = retry_response.json()
         except Exception as exc:
@@ -526,7 +541,7 @@ async def reconcile_ambiguous_order(
             return {"error": f"协调重试被 ERP 拒绝: {message}", "reconciled": True, **rejection}
 
         order = retry_payload.get("data") or {}
-        if not isinstance(order.get("id"), int) or order.get("orderNumber") != order_number:
+        if not _matches_order(order, order_number, order_request):
             return {
                 "error": "协调重试返回成功但订单标识不明确",
                 "reconciliationRequired": True,
@@ -543,12 +558,12 @@ async def reconcile_ambiguous_order(
             trace_id=resolved_trace,
             erp_audit_ref=audit_ref,
             outcome={
-                "idempotencyOutcome": "RECONCILIATION_RETRY_CREATED",
+                "idempotencyOutcome": "RECONCILIATION_RETRY_UPDATED" if "orderId" in order_request else "RECONCILIATION_RETRY_CREATED",
                 "erpAuditRefStatus": "AVAILABLE",
                 "reconciliationAttempts": attempt,
             },
         )
-        return {**order, "reconciled": True, "createdDuringReconciliation": True}
+        return {**order, "reconciled": True, "createdDuringReconciliation": "orderId" not in order_request}
 
     return {
         "error": last_error,
@@ -580,6 +595,66 @@ def _serialize_request(data: dict) -> dict:
         elif isinstance(value, dict):
             _serialize_request(value)
     return data
+
+
+async def _amend_order(repository: DecisionRepository, client, identity: dict, args: dict) -> dict:
+    owner, thread = identity["sub"], identity["thread"]
+    order_id, details = args["order_id"], args["order_detail"]
+    if order_id <= 0 or (details is None and args["expected_delivery_date"] is None and args["remark"] is None):
+        return {"error": "请指定原订单和需要修改的内容。"}
+    if details is not None and not args["decision_id"]:
+        return {"error": "修改明细必须重新比价并审批，未修改原订单。", "requiresRequote": True}
+    original = await repository.original_order(owner, order_id)
+    if not original:
+        return {"error": "无法核对当前用户的原订单，未执行修改。"}
+    decision_id = args["decision_id"] if details is not None else original["decision_id"]
+    events = await repository.events_for_owner(decision_id, owner)
+    approval = approved_amendment(events, thread, amendment_digest(args))
+    if not approval:
+        return {"error": "没有与本次修改匹配的人工批准记录，未修改原订单。"}
+    patch = {key: value for key, value in (
+        ("expectedDeliveryDate", args["expected_delivery_date"]), ("remark", args["remark"]),
+    ) if value is not None}
+    if details is None:
+        # An approval for a note/date cannot be reused to overwrite a later change.
+        if not await repository.append_event(
+                decision_id, owner, "METADATA_UPDATE_DISPATCHED", actor_user_id=owner,
+                event_key=f"metadata:{approval}", payload={"orderId": order_id, "approvalRequestId": approval}):
+            return {"error": "这次修改已提交，请核对原单。"}
+        response = await client.put(f"/orders/update/{order_id}", json=patch)
+        payload = response.json()
+        if response.status_code >= 400 or payload.get("code") != 200:
+            return {"error": payload.get("message") or "更新失败，请核对原单。"}
+        return payload["data"]
+
+    if (len(details) != 1 or set(details[0]) - {"partId", "quantity", "unitPrice", "remark"}
+            or type(details[0].get("partId")) is not int or type(details[0].get("quantity")) is not int):
+        return {"error": "请使用新比价推荐的单项明细。", "requiresRequote": True}
+    request = {**patch, "orderId": order_id, "orderNumber": original["order_number"], "orderDetail": details}
+    claim = await repository.get_claim(decision_id, owner)
+    if claim:
+        key = "agent-update:" + decision_id
+        sent = _dispatch_payload(events, key).get("orderRequest") or {}
+        if (claim["idempotency_key"] != key or {k: v for k, v in sent.items() if k != "quote"} != request):
+            return {"error": "该决策已用于其他申请，不能改写。", "requiresRequote": True}
+        if claim["claim_state"] == "SUCCEEDED":
+            return {"id": claim["order_id"], "orderNumber": claim["order_number"], "replayed": True}
+        if claim["claim_state"] == "RECONCILIATION_REQUIRED":
+            return await reconcile_ambiguous_order(repository, client, owner_user_id=owner, decision_id=decision_id)
+        if claim["claim_state"] == "REJECTED":
+            return {"error": "原申请已失效，请重新比价并审批。", "requiresRequote": True}
+        return {"error": "改单结果待核对，请勿重复提交。"}
+    authorization = await authorize_order_from_evidence(
+        repository, owner_user_id=owner, decision_id=decision_id, policy_version=args["policy_version"],
+        order_detail=details, original=original, thread_id=thread,
+    )
+    result = await dispatch_claimed_order(
+        repository, client, owner_user_id=owner, decision_id=decision_id, authorization=authorization,
+        request_data=request, trace_id=identity["trace"],
+    )
+    if result.get("reconciliationRequired"):
+        return await reconcile_ambiguous_order(repository, client, owner_user_id=owner, decision_id=decision_id)
+    return result
 
 
 def register_order_tools(mcp: FastMCP):
@@ -710,58 +785,32 @@ def register_order_tools(mcp: FastMCP):
         order_detail: Optional[List[dict]] = None,
         expected_delivery_date: Optional[str] = None,
         remark: Optional[str] = None,
+        decision_id: Optional[str] = None,
+        policy_version: str = POLICY_VERSION,
+        invocation_envelope: dict | None = None,
         ctx: Context = None,
     ) -> dict:
+        """仅更新本人待审核订单。修改明细须按原预算重新比价并审批。
+
+        order_id 是原订单 ID。只改预计交期或备注时，不传 order_detail 和 decision_id。
+        替换明细时，传本次新比价的 decision_id、policy_version 及推荐的唯一一项
+        order_detail（partId、quantity、unitPrice）。不允许提高原预算或修改状态。
         """
-        更新采购订单（PUT /orders/update/{id}）。
-
-        orderDetail 为可选，传入则替换原有明细。
-        Agent 只能修改待审核订单的预计交期、备注和物料明细；状态流转由采购人员完成。
-
-        Args:
-            order_id: 订单 ID（路径参数，必填）
-            order_detail: 订单明细列表（可选），每项需提供 partId, quantity, unitPrice
-            expected_delivery_date: 预计交货日期
-            remark: 备注
-        """
-        http_client = ctx.request_context.lifespan_context.get("http_client")
-
-        if order_detail is not None:
-            allowed_detail_fields = {"partId", "quantity", "unitPrice", "remark"}
-            for detail in order_detail:
-                if not isinstance(detail, dict) or set(detail) - allowed_detail_fields:
-                    return {"error": "订单明细只允许 partId、quantity、unitPrice、remark 字段"}
-                if not isinstance(detail.get("partId"), int) or not isinstance(detail.get("quantity"), int) \
-                        or detail["quantity"] <= 0 or _positive_decimal(detail.get("unitPrice")) is None:
-                    return {"error": "订单明细必须包含有效的 partId、正整数 quantity 和正数 unitPrice"}
-
-        # 构建请求体（映射到 API 字段名，只包含非 None 字段）
-        request_data = {}
-        if expected_delivery_date is not None:
-            request_data["expectedDeliveryDate"] = expected_delivery_date
-        if remark is not None:
-            request_data["remark"] = remark
-        if order_detail is not None:
-            request_data["orderDetail"] = order_detail
-
-        request_data = _serialize_request(request_data)
-
+        lifespan = ctx.request_context.lifespan_context
         try:
-            response = await http_client.put(
-                f"/orders/update/{order_id}",
-                json=request_data
+            identity = verify_invocation(
+                invocation_envelope, audience="order_update", replay_guard=lifespan.get("invocation_replay_guard"),
             )
-            response.raise_for_status()
-            result = response.json()
-
-            if result.get("code") != 200:
-                return {
-                    "error": f"API error: code={result.get('code')}, message={result.get('message')}"
-                }
-
-            return result.get("data", {})
-        except Exception as e:
-            return {"error": str(e)}
+            args = dict(order_id=order_id, order_detail=order_detail, expected_delivery_date=expected_delivery_date,
+                        remark=remark, decision_id=decision_id, policy_version=policy_version)
+            return await _amend_order(DecisionRepository(lifespan["decision_storage"]), lifespan["http_client"],
+                                      identity, args)
+        except (OrderDecisionValidationError, DecisionUnavailableError) as exc:
+            return {"error": str(exc), "requiresRequote": True}
+        except DecisionClaimedError:
+            return {"error": "该决策已用于其他申请，请先核对订单状态。"}
+        except Exception:
+            return {"error": "未能确认改单结果，请核对审批记录和 ERP 原单。"}
 
     @mcp.tool(name=f"{GROUP_NAME}_search_details")
     async def search_order_details(

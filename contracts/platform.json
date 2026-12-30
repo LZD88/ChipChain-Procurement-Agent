@@ -63,9 +63,10 @@
       "operations": [
         "POST /api/orders/create",
         "GET /api/orders/idempotency/{key}",
-        "GET /api/procurement/quote-candidates"
+        "GET /api/procurement/quote-candidates",
+        "PUT /api/orders/update/{id}"
       ],
-      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.3", "part-quote-revision", "supplier-quote-revision", "agent.quote", "quote-recheck-before-create", "quote-conflict.409"]
+      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.3", "part-quote-revision", "supplier-quote-revision", "agent.quote", "quote-recheck-before-create", "quote-conflict.409", "agent-amendment-requote", "original-order-budget", "once-per-amendment"]
     },
     "sandbox.files": {
       "version": "1.0.0",

@@ -102,12 +102,14 @@ class BusinessResultMiddleware(AgentMiddleware):
             data = parse_business_result(last.content)
             if last.status == "error" and isinstance(last.content, str) and last.content.startswith(f"User rejected the tool call for `{name}`"):
                 answer = "人工审批已拒绝，本次订单操作未执行。"
+            elif name == "order_update" and data and data.get("error"):
+                answer = str(data["error"])
             elif name == "order_create" and data and data.get("error") and data.get("requiresRequote") is True:
                 answer = "原报价已失效，本次未创建订单。请重新比价并确认最新的物料、价格和供应条件。"
             elif last.status != "error" and data and not data.get("error") and (data.get("orderNumber") or data.get("orderId")):
                 label = "创建" if name == "order_create" else "更新"
                 if data.get("replayed") is True:
-                    label = "创建过，本次返回原单"
+                    label = f"{label}过，本次返回原单"
                 answer = f"采购单已{label}。订单号：{data.get('orderNumber', data.get('orderId'))}。订单状态以 ERP 返回为准：{data.get('status', '请在订单详情查看')}。"
         if answer is not None:
             return {"messages": [AIMessage(content=answer)], "jump_to": "end"}

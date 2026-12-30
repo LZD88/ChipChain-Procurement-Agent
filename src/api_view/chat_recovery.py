@@ -51,7 +51,8 @@ class ChatRecovery:
                     ):
                         return "needs_review"
                     await record_hitl_approval_requests(
-                        DecisionRepository(self.storage), thread_id=thread_id, user_id=run.user_id, action_requests=actions,
+                        DecisionRepository(self.storage), thread_id=thread_id, user_id=run.user_id,
+                        action_requests=[dict(a) for a in actions], interrupt_id=getattr(item, "id", None),
                     )
                 elif item.value.get("type") != "order_info_request":
                     return "needs_review"

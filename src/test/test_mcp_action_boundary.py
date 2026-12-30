@@ -3,7 +3,9 @@ import inspect
 import pytest
 
 from agent.invocation_context import InvocationContextError, verify_invocation
-from agent.main_agent import create_main_agent
+from fastmcp import Client, FastMCP
+from langchain_mcp_adapters.tools import load_mcp_tools
+from agent.tools.scoped_mcp import wrap_signed_mcp_tool
 from mcp_server.decision_db import DecisionDBSettings
 from mcp_server.tools import inventory_tools, order_tools, parts_tools, procurement_tools, suppliers_tools
 
@@ -18,10 +20,16 @@ def test_unsigned_action_context_is_rejected_but_read_modules_do_not_require_it(
     assert "verify_invocation" in inspect.getsource(order_tools)
 
 
-def test_agent_factory_wraps_only_actionable_mcp_tools():
-    source = inspect.getsource(create_main_agent)
-    assert '{"procurement_compare", "order_create"}' in source
-    assert "wrap_signed_mcp_tool" in source
+@pytest.mark.asyncio
+async def test_model_cannot_supply_an_identity_for_comparison_or_order_writes():
+    server = FastMCP("business-actions")
+    order_tools.register_order_tools(server)
+    procurement_tools.register_procurement_tools(server)
+    async with Client(server) as client:
+        tools = {tool.name: tool for tool in await load_mcp_tools(client.session)}
+        for name in ("procurement_compare", "order_create", "order_update"):
+            public = wrap_signed_mcp_tool(tools[name]).tool_call_schema.model_json_schema()
+            assert "invocation_envelope" not in public["properties"]
 
 
 def test_decision_database_defaults_to_dedicated_account(monkeypatch):

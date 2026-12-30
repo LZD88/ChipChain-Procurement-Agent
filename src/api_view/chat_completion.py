@@ -72,10 +72,10 @@ class ChatCompletion:
             value = item.value
             event = {"type": "interrupt", "thread_id": thread_id}
             if isinstance(value, dict) and "action_requests" in value:
-                actions = value["action_requests"]
+                actions = [dict(action) for action in value["action_requests"]]
                 await record_hitl_approval_requests(
                     repository, thread_id=thread_id, user_id=user_id,
-                    action_requests=actions, prompt_metadata=prompt_metadata,
+                    action_requests=actions, prompt_metadata=prompt_metadata, interrupt_id=getattr(item, "id", None),
                 )
                 event.update(interrupt_type="hitl_approval", action_requests=actions,
                              review_configs=value.get("review_configs", []))

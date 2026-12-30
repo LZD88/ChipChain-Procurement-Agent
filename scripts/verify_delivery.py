@@ -50,6 +50,7 @@ async def fixture_quote(client):
 async def order(client, key, *, quote=None, replay=False):
     if quote is None:
         quote = await fixture_quote(client)
+    quote = {**quote, "decisionId": "DEC-" + key, "budget": 10}
     detail = {name: quote[name] for name in ("partId", "quantity", "unitPrice")}
     r = await client.post("/orders/create", headers={"Idempotency-Key": key, "X-Request-Id": str(uuid4())},
                           json={"orderNumber": "PO-" + key, "orderDetail": [detail], "quote": quote})

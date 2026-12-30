@@ -211,7 +211,7 @@ async def create_main_agent(
     for tool in [*precomputed.analyst_mcp_tools, *precomputed.order_mcp_tools]:
         mcp_tools[tool.name] = (
             wrap_signed_mcp_tool(tool)
-            if tool.name in {"procurement_compare", "order_create"}
+            if tool.name in {"procurement_compare", "order_create", "order_update"}
             else tool
         )
     from agent.role_factory import build_role_definitions
