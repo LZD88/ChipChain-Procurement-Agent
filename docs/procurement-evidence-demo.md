@@ -1,66 +1,105 @@
-# 本地采购证据演示
+# 5 分钟答辩演示 · 一张采购单怎么改得对
 
-## 1. 启动
+**演示目标**　采购 500 片六轴惯性传感器，预算 9000 元，14 天内交付。先解释为什么推荐了贵 630 元的方案，再证明超预算时原单不会被改掉。
 
-填写 `.env` 中的 Agent MySQL、ERP 服务账号、专用 `DECISION_DB_*` 和至少 32 字节的
-`MCP_INVOCATION_SIGNING_SECRET`，然后依次启动 ERP、MCP 和 Web：
+[操作手册](user-guide/README.md#采购助手) · [改单截图](user-guide/README.md#修改待审核订单) · [验收数据](evidence/procurement-freeze.md) · [固定回归](procurement-acceptance.md)
+
+## 上台前选好演示方式
+
+- **不调用模型**。打开本页、两张改单截图和验收报告，按下面时间讲解。需要现场复验时，提前准备好独立 MySQL 和 ERP 包，运行文末的定向用例。脚本指定模型选择的工具和审批选项，实际执行比价、审批中断、恢复和数据库事务。
+- **现场操作**。只使用隔离演示库。准备助手和 ERP 两个登录页面。常规 Web 入口会按环境配置调用护栏和模型服务，可能产生费用。自然语言示例是演示用的提问方式，本次未验证付费模型的回答。
+
+现场操作需先按 [启动说明](../README.md#安装与启动) 配好助手 MySQL、ERP 服务账号、决策库 `DECISION_DB_*` 和至少 32 字节的 `MCP_INVOCATION_SIGNING_SECRET`。确认 ERP 已完成 V4、V5 迁移，演示库有下表两条物料。先启动 ERP 和所需的沙箱服务，再在助手根目录用两个终端分别运行 MCP 和 Web。
 
 ```powershell
+# 终端一
 $env:PYTHONPATH = "src"
-& .\.venv\Scripts\python.exe -m mcp_server.server_main
-& .\.venv\Scripts\python.exe start_web.py
+python -m mcp_server.server_main
 ```
 
-浏览器登录后输入：
+```powershell
+# 终端二
+python start_web.py
+```
+
+用 Google Chrome 打开启动器给出的工作台地址，ERP 默认入口为 [采购工作空间](http://localhost:8082/)。只在演示库里点确认。若演示库已有调价或停供，以实际结果为准。
+
+## 0:00–1:00　为什么推荐更贵的供应商
+
+在助手新建会话，发送这一条只读比价请求。
 
 ```text
-帮我采购500片六轴惯性传感器，预算9000元，要求两周内交付。先给出方案，再创建采购单。
+标准比价：500片六轴惯性传感器，预算9000元，14天内交付
 ```
 
-`procurement_compare` 先持久化证据再返回决策 ID。MCP 重启后该 ID 仍能读取；数据库不可用时
-比较结果不会包含可下单 ID。部署前产生的旧临时 ID 不迁移，必须重新比较。
+脱敏演示物料的型号均为 `CS-IMU-06`，封装均为 `LGA-14`。两家都在预算内且能按期交付。
 
-## 2. 批准或拒绝
+| 供应商 | 物料编码 | 单价 | 总价 | 交期 | 综合分 |
+|---|---|---:|---:|---:|---:|
+| 晶穹电子 | CS-SNS-12-02 | 17.06 元 | 8530 元 | 7 天 | 97.42 |
+| 云栈供应链 | CS-SNS-12-01 | 15.80 元 | 7900 元 | 12 天 | 89.58 |
 
-工作台显示人工审批卡片。选择批准会追加 `APPROVED` 后执行严格字段校验和原子 claim；选择
-拒绝会追加 `REJECTED`，不会调用 ERP。重复提交同一审批返回冲突，跨用户恢复统一不可见。
+> 便宜的方案少花 630 元，推荐的方案早到 5 天。两家信用和库存起订量得分一样，晶穹在价格项少了约 2.58 分，在交期项多了约 10.42 分，所以排第一。采购人员可以看到这笔取舍，再决定是否批准。
 
-## 3. 查看证据
+## 1:00–2:00　找到这次推荐的依据
 
-点击工作台右上角“决策证据”，粘贴本轮 `DEC-...`。也可以在浏览器已登录会话中执行：
+1. 复制回答末尾的 `DEC-…`，打开工作台顶部 **决策证据**。在 **候选解释** 看合格状态和分项。价格占 35 分，交期 25 分，信用 25 分，库存和起订量 15 分。停供等不合格报价不参与定价、交期基准。
+2. 打开 **策略回放**，选择 `supplier-score-v2` 并点 **运行模拟回放**。相同事实和策略应得到相同推荐。回放只读已存事实，单独记录结果，不会发起审批或写入 ERP。
+3. 解释两个编号的区别。决策编号对应一次比价，订单号对应 ERP 中的单据。只做比价时，**授权关联** 中可以没有订单。
 
-```javascript
-const headers = {"X-Requested-With":"DeepAgent"};
-const list = await fetch('/api/decisions?page=1&size=20', {headers}).then(r => r.json());
-const id = list.items[0].decisionId;
-const evidence = await fetch(`/api/decisions/${encodeURIComponent(id)}`, {headers}).then(r => r.json());
-console.log(evidence);
+> 如果明天价格变了，回放仍能解释今天为什么选它。要知道明天能否按这个价买，就得重新比价。
+
+## 2:00–3:00　人工批准后查原单
+
+在演示会话中发送下列请求。核对出现的是 **确认采购方案**。展开 **审计与追溯信息**，记录实际用于建单的决策编号。若中间重新比过价，它会和刚才的编号不同。
+
+```text
+请按500片六轴惯性传感器、预算9000元、14天内交付的条件核对报价，申请创建一张待审核采购订单。
 ```
 
-详情保留不可变请求/来源/结果，并以事件连接审批、订单、Trace 和 ERP 审计引用。缺失关系显示为
-缺失或待补，不伪造链接；Trace 后端过期不影响证据读取。
+确认 500 片、17.06 元、总额 8530 元后，点 **确认创建待审核订单**。复制返回的订单号，到 ERP **采购订单** 搜索，展示“待审核”。若选择 **暂不创建**，ERP 不应新增订单。
 
-## 4. 模拟回放
+> 助手只提交采购申请。审核、入库分别由 ERP 中有权限的人员完成。审批时已经变价、停供或报价超过 15 分钟，系统会要求重新比价和确认。
 
-```javascript
-const policies = await fetch('/api/decisions/policies', {headers}).then(r => r.json());
-const replay = await fetch(`/api/decisions/${encodeURIComponent(id)}/replay`, {
-  method: 'POST', headers: {...headers, 'Content-Type':'application/json'},
-  body: JSON.stringify({policyVersion: policies.items[0].version}),
-}).then(r => r.json());
-console.log(replay.manifest.simulation, replay.diff);
-```
+## 3:00–4:15　先拦超额，再改原单
 
-期望 `simulation` 为 `true`。回放只使用存储事实和注册策略，生成独立 replay 记录；订单数、claim
-和原证据不变。将策略改为不存在的版本会得到 422，不会静默使用最新策略。
+保持刚才的订单为待审核。需要原订单 ID 时，打开建单决策的 **授权关联 → ERP 订单**，用实际值替换方括号。不要把物料 ID 当成订单 ID。
 
-## 5. 自动验证
+| 操作 | 观察重点 |
+|---|---|
+| 发送 `把订单[原订单 ID]改为600片六轴惯性传感器，原预算9000元、14天交期不变，先重新比价。` | 最便宜也要 9480 元，无合格推荐。ERP 保持 500 片。 |
+| 打开 [超预算拦截截图](user-guide/images/assistant-amendment-over-budget.png) | 这是另一项隔离测试。即便新报价给出 10236 元的推荐，仍超原预算 1236 元，确认按钮不可用。服务端也会拒绝。 |
+| 发送 `把订单[原订单 ID]改为520片六轴惯性传感器，按原预算9000元、14天交期重新比价，申请修改原订单。` | 看 [预算内审批卡](user-guide/images/assistant-amendment.png)。原单号不变，520 × 17.06 = 8871.20 元，剩余 128.80 元。点 **确认修改原订单** 后在 ERP 复核。 |
+| 只把原单备注改为“分箱包装，外箱标注批次” | 核对原单号和备注，仍需确认，无需重新比价，金额不变。 |
+
+> 新的比价决策解释了为什么能改到 520 片，建单时确定的 9000 元始终是上限。成功改单后，系统里仍只有一张订单。
+
+## 4:15–5:00　出现故障怎么办
+
+展示 [验收表](evidence/procurement-freeze.md) 中的两条证据。
+
+- **写单可靠性**。ERP 已提交但回包丢失时，助手按本次建单或改单的幂等键查询结果。已完成就关联原单。仍在处理中时先核对，不另建一单。
+- **响应时间**。本机隔离环境下，20 个并发会话共发出 100 次标准比价，100 次都核验成功，完整回答 P95 约 1.09 秒。这个数字没有计入付费模型生成，不能代替自由对话耗时。
+
+> 这个项目把推荐理由、人工授权和实际执行分开记录。出现争议可以查当时的依据，断线之后可以查同一笔业务有没有成功。
+
+## 面试追问
+
+| 问题 | 回答要点 |
+|---|---|
+| 为什么不用模型直接选最低价？ | ERP 提供报价，规则先排除不合格项，再按公开权重评分。模型负责理解和编排，金额、资格和写入由程序核对。 |
+| 报价从 10 元改成 19 元再改回来呢？ | 物料报价版本增加两次。ERP 在写入事务中复核物料和供应商版本，旧审批失效。已经成功的同一请求只取原结果。 |
+| 建单被拒绝和请求断线有什么区别？ | 拒绝不派发。断线时 ERP 可能已提交，先查原键。只有明确查无结果且配置允许时，才按原申请重试一次。 |
+| 历史记录能否充当最新报价？ | 回放只解释历史。缺少报价版本需重新比价。不能核实原预算的旧单不可由助手自动替换明细。 |
+| 实际节省了多少采购成本？ | 样例只验证规则，没有实盘节省金额或人工工时结论。630 元是两个报价的价差。 |
+
+## 现场定向复验
+
+按照 [固定验收的环境和构建步骤](procurement-acceptance.md#如何复验) 准备测试终端，保留 `CHIP_QUOTE_ERP_JAR` 和回环 MySQL 设置。在助手根目录执行。用例用 AX100 和 1600 元预算验证同一套规则，和台上展示的传感器数据分开。
 
 ```powershell
-& .\.venv\Scripts\python.exe -m pytest -q src/test/test_durable_comparison.py src/test/test_durable_order.py src/test/test_order_lifecycle.py src/test/test_order_reconciliation.py src/test/test_hitl_decision_events.py src/test/test_decision_api.py src/test/test_decision_replay.py
-npm --prefix frontend test
-npm --prefix frontend run build
+python -m pytest -q -rs src/test/test_procurement_acceptance.py -k "requested_pieces or reversal_before_first_dispatch or approved_quantity_change or lost_amendment_response"
+node --test frontend/src/utils/approvalPresentation.test.js frontend/src/utils/conversationRecovery.test.js frontend/src/api/chat.test.js
 ```
 
-如 ERP 调用发送后超时，证据页显示待协调状态。默认不自动重试；只有 ERP 明确报告 `ABSENT`
-且配置允许时，才以原订单号、原请求和原幂等键重试一次，避免重复订单。
+第一行选中 5 项，包含改价和停供后恢复两个独立场景。若出现跳过，请先检查测试环境，不能当作通过。需要核对原始事件或回放字段时，参考 [决策证据 API](decision-evidence-api.md)。

@@ -59,6 +59,8 @@
 
 [完整操作手册](docs/user-guide/README.md) · [采购助手](docs/user-guide/README.md#采购助手) · [ERP 采购协同平台](docs/user-guide/README.md#erp-采购协同平台) · [Agent 观测中心](docs/user-guide/README.md#agent-观测中心) · [评测中心](docs/user-guide/README.md#评测中心) · [后端实验项目](docs/user-guide/README.md#后端实验项目)
 
+[5 分钟答辩演示](docs/procurement-evidence-demo.md) · [改单操作图解](docs/user-guide/README.md#修改待审核订单) · [24 项固定采购验收](docs/procurement-acceptance.md) · [验收与压测报告](docs/evidence/procurement-freeze.md)
+
 从发布版本复现比价、审批、入库和评测 Worker，见 [四仓 Release 联调复现](docs/reproduce-release.md)。
 
 ## 安装与启动
@@ -120,17 +122,19 @@ Web 和 CLI 使用同一份日志配置；`APP_ENV=production` 时同时追加�
 ```
 
 主 Agent 把完整采购请求交给 `procurement-orchestrator`。在线比价使用 `supplier-score-v2`。
-指定 AX100 时，AX1000 不参与评分。仅找到近似型号或同名物料有多种规格时，助手会列出选项。
-用物料编码重新比价，或提供能唯一确定规格的型号和封装。
+指定 AX100 时，AX1000 不参与评分。仅找到近似型号、同名物料有多种规格或计量单位不一致时，助手会请你确认。
+例如，要求 100 片而供应商按套供货时，不会直接推荐 100 套。请核对物料编码和单位后重新比价。
 
 供应商合作状态、预算、交期、起订量和库存资料都合格的报价，才参与价格和交期基准计算。
 评分权重为价格 35、交期 25、信用 25、库存与起订量 15。被淘汰的报价保留原因。
 历史决策和已发布的固定规则套件仍可按 `supplier-score-v1` 回放。
 
-用户明确要求下单且人工批准后，助手核对原始决策。ERP 在建单事务中复核报价。
-涨价、降价、停供、供应商或关键规格变化时，本次不建单，请重新比价并确认。
-已成功的同一请求返回原单，变更原申请不能复用决策。Agent 新单仍处于待审核状态。
-[固定业务验收用例与运行方法](docs/procurement-acceptance.md)
+用户要求下单并批准后，助手核对原始决策。ERP 在事务内复核物料和供应商报价版本。
+涨价、降价、停供或关键规格变化都要重新比价并确认，即使写入前已恢复原值。已成功的同一请求返回原单。
+
+助手只修改本人通过助手创建的待审核订单。修改明细需重新比价和审批，金额不得超过建单时的原预算。
+只改订单备注或预计交期仍需人工确认，无需新比价。原预算无法核实时，助手拒绝修改明细。
+部署前请核对 [订单协议 3.0.0 与 ERP 迁移要求](docs/platform-contracts.md#订单写入与重试)。
 
 比价会在返回 `decisionId` 前写入 MySQL；存储失败时明确返回不可下单结果。旧版本产生的
 进程内临时 ID 不回填，也不能继续下单，必须重新执行 `procurement_compare`。ERP 调用发送后
@@ -139,8 +143,8 @@ Web 和 CLI 使用同一份日志配置；`APP_ENV=production` 时同时追加�
 
 登录后点击工作台右上角“决策证据”可查看候选解释、审批/订单生命周期和授权关联；策略回放
 带有“模拟”标签，只读取已存来源事实并记录独立 provenance，绝不触发审批、认领或 ERP 写入。
-完整 API 与可复制本地演示见 [决策证据 API](docs/decision-evidence-api.md) 和
-[采购证据演示](docs/procurement-evidence-demo.md)。
+完整 API 与演示见 [决策证据 API](docs/decision-evidence-api.md) 和
+[采购比价、审批与改单演示](docs/procurement-evidence-demo.md)。
 
 版本化离线评测使用声明式场景、冻结 fixture 和隔离 runner，报告公开每项指标的分子、分母与
 排除原因，并把安全回归置于延迟/成本改善之前。套件编写、基线策略、API 权限和可直接用于 CI 的
