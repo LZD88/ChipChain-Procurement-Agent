@@ -21,7 +21,7 @@ def test_original_policy_replay_uses_stored_facts_and_returns_structured_zero_di
         "result": deepcopy(evidence.result),
     }
     before = deepcopy(stored)
-    simulated = replay_policy(get_replay_policy("supplier-score-v1").evaluator, stored)
+    simulated = replay_policy(get_replay_policy(evidence.policy_version).evaluator, stored)
     diff = replay_diff(stored["result"], simulated)
 
     assert simulated["recommendedPartId"] == stored["result"]["recommendedPartId"]

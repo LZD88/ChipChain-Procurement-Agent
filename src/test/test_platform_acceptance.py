@@ -92,7 +92,7 @@ async def test_question_approval_real_erp_storage_reconciliation_and_diagnostic(
                     await release_dispatch.wait()
                     claim = await authorize_order_from_evidence(
                         repository, owner_user_id="alice", decision_id=decision_id,
-                        policy_version="supplier-score-v1", order_detail=detail,
+                        policy_version=evidence.policy_version, order_detail=detail,
                     )
                     result = await dispatch_claimed_order(
                         repository, agent_client, owner_user_id="alice", decision_id=decision_id,
@@ -203,7 +203,7 @@ async def test_question_approval_real_erp_storage_reconciliation_and_diagnostic(
                 amount=Decimal(str(candidate['unitPrice']))*candidate['quantity']
                 response=await client.post(f'/control-tower/reconciliation/{order_id}/invoice',json={'invoiceNumber':'QA-INVOICE','quantity':500,'amount':float(amount),'taxRate':13});assert response.status_code==200
                 report=(await client.get('/v2/control-tower/reconciliation')).json()['data'];assert report['items'][0]['matchStatus']=='MATCHED'
-                with pytest.raises(DecisionClaimedError):await authorize_order_from_evidence(repository,owner_user_id='alice',decision_id=evidence.decision_id,policy_version='supplier-score-v1',order_detail=detail)
+                with pytest.raises(DecisionClaimedError):await authorize_order_from_evidence(repository,owner_user_id='alice',decision_id=evidence.decision_id,policy_version=evidence.policy_version,order_detail=detail)
                 async with instance.db.cursor() as cur:
                     await cur.execute('SELECT COUNT(*) n FROM purchase_order');assert (await cur.fetchone())['n']==1
                     await cur.execute('SELECT current_quantity FROM inventory WHERE part_id=%s',(candidate['partId'],));assert (await cur.fetchone())['current_quantity']==INVENTORIES[candidate['partId']]['currentQuantity']+500

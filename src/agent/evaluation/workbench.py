@@ -227,7 +227,7 @@ class Workbench:
 
     async def manifest(self, suite, variant, *, mode, failure_id=None, experiment_id=None, arm=None):
         from agent.prompt_releases.usage import price_configuration, UsageRecorder
-        from agent.policies.procurement import POLICY_VERSION
+        from agent.policies.procurement import LEGACY_POLICY_VERSION, POLICY_VERSION
         state = await self.prompts.state()
         bundle = await self.prompts.get_version(variant.promptVersion or state["stable"])
         from agent.evaluation.storage import freeze_prompt
@@ -235,6 +235,11 @@ class Workbench:
         configuration = configuration_for(variant)
         deployment = deployment_fingerprint()
         fixtures = fixtures_for(suite.fixtureVersion)
+        # Both published rule suites pin supplier-score-v1, including selected-case reruns.
+        frozen_rules = mode == "rule-contract" and suite.fixtureVersion in {
+            "procurement-fixtures-v1", "procurement-fixtures-v2",
+        }
+        policy = LEGACY_POLICY_VERSION if frozen_rules else POLICY_VERSION
         price_key = "EVALUATION_PRICE_" + configuration["model"].upper().replace("-", "_")
         prices = {}
         if os.getenv(price_key + "_INPUT_PER_1K") and os.getenv(price_key + "_OUTPUT_PER_1K"):
@@ -243,8 +248,8 @@ class Workbench:
                       "priceCurrency": os.getenv("EVALUATION_PRICE_CURRENCY", "CNY")}
         price_snapshot=price_configuration()
         return EvaluationRunManifest(suiteId=suite.suiteId, suiteVersion=1, suiteFingerprint=suite.content_fingerprint(),
-            fixtureVersion=suite.fixtureVersion, fixtureFingerprint=digest(fixtures), policyVersion=POLICY_VERSION,
-            policyFingerprint=digest(POLICY_VERSION), codeRevision=deployment, deploymentFingerprint=deployment,
+            fixtureVersion=suite.fixtureVersion, fixtureFingerprint=digest(fixtures), policyVersion=policy,
+            policyFingerprint=digest(policy), codeRevision=deployment, deploymentFingerprint=deployment,
             promptVersion=bundle.version, promptFingerprint=bundle.fingerprint,
             skillFingerprint=digest([deployment, variant.skillVariant]), skillVariant=variant.skillVariant,
             modelId=configuration["model"], providerId=configuration["provider"], modelConfigFingerprint=digest(configuration),

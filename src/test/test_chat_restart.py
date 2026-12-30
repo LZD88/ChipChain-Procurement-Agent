@@ -205,7 +205,7 @@ def install_fixture_graph(erp, *, restarting):
         detail = [{key: candidate[key] for key in ("partId", "quantity", "unitPrice")}]
         authorization = await authorize_order_from_evidence(
             repository, owner_user_id=USER_ID, decision_id=decision_id,
-            policy_version="supplier-score-v1", order_detail=detail,
+            policy_version=result["policyVersion"], order_detail=detail,
         )
         return await dispatch_claimed_order(
             repository, erp, owner_user_id=USER_ID, decision_id=decision_id, authorization=authorization,

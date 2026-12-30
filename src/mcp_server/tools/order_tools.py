@@ -16,6 +16,7 @@ from agent.decision_repository import (
     DecisionUnavailableError,
 )
 from agent.invocation_context import verify_invocation
+from agent.policies.procurement import POLICY_VERSION
 
 from typing import Optional, List
 
@@ -542,7 +543,7 @@ def register_order_tools(mcp: FastMCP):
         decision_id: str,
         order_number: Optional[str] = None,
         expected_delivery_date: Optional[str] = None,
-        policy_version: str = "supplier-score-v1",
+        policy_version: str = POLICY_VERSION,
         remark: Optional[str] = None,
         invocation_envelope: dict | None = None,
         ctx: Context = None,
@@ -575,8 +576,8 @@ def register_order_tools(mcp: FastMCP):
 
         if not decision_id or not decision_id.startswith("DEC-"):
             return {"error": "创建订单必须携带 procurement_compare 返回的有效 decision_id"}
-        if policy_version != "supplier-score-v1":
-            return {"error": "不支持的采购决策规则版本"}
+        if policy_version != POLICY_VERSION:
+            return {"error": "采购规则已更新，请重新比价并确认后再下单"}
         if not order_detail:
             return {"error": "订单至少需要一项物料明细"}
         allowed_detail_fields = {"partId", "quantity", "unitPrice", "remark"}

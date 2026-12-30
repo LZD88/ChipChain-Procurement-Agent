@@ -169,7 +169,7 @@ async def test_restart_then_two_replicas_create_one_linked_idempotent_order():
                     repository,
                     owner_user_id="alice",
                     decision_id=evidence.decision_id,
-                    policy_version="supplier-score-v1",
+                    policy_version=restored["policy_version"],
                     order_detail=order_detail,
                     claim_token=token,
                 )

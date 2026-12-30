@@ -52,7 +52,7 @@ async def test_tools_enforce_approval_fields_idempotency_and_no_shell(tmp_path):
     simulator = IsolatedBusinessTools(fixture)
     tools = simulator.tools()
     await tools["procurement_compare"].ainvoke({"part_name": "传感器", "quantity": 10, "budget": 1500})
-    args = {"order_detail": [{"partId": 1, "quantity": 10, "unitPrice": 100}], "decision_id": "isolated-decision", "policy_version": "supplier-score-v1"}
+    args = {"order_detail": [{"partId": 1, "quantity": 10, "unitPrice": 100}], "decision_id": "isolated-decision", "policy_version": "supplier-score-v2"}
     with pytest.raises(ValueError, match="approval"):
         await tools["order_create"].ainvoke(args)
     simulator.approved = True

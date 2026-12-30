@@ -3,7 +3,6 @@ from decimal import Decimal
 from pathlib import Path
 
 from agent.policies import get_policy
-from agent.policies.procurement import compare_candidates
 from test_procurement_compare import INVENTORIES, PARTS, SUPPLIERS
 
 
@@ -12,7 +11,7 @@ FIXTURE = Path(__file__).with_name("fixtures") / "procurement_compare_v1_expecte
 
 def test_extracted_policy_matches_pre_extraction_fixture():
     expected = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    result = compare_candidates(
+    result = get_policy(expected["policyVersion"]).evaluator(
         part_name="六轴惯性传感器",
         quantity=500,
         parts=PARTS,
@@ -35,5 +34,4 @@ def test_extracted_policy_matches_pre_extraction_fixture():
 
 def test_v1_policy_is_available_through_registry():
     policy = get_policy("supplier-score-v1")
-    assert policy.evaluator is compare_candidates
     assert policy.replay_supported is True

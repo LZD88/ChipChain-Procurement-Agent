@@ -10,9 +10,9 @@ from mcp_server.tools.procurement_tools import compare_candidates
 
 PARTS = [
     {"id": 23, "partCode": "CS-SNS-12-01", "name": "六轴惯性传感器", "model": "CS-IMU-06",
-     "purchasePrice": 15.8, "supplierId": 6, "minOrderQuantity": 100, "leadTimeDays": 12},
+     "purchasePrice": 15.8, "unit": "片", "supplierId": 6, "minOrderQuantity": 100, "leadTimeDays": 12},
     {"id": 24, "partCode": "CS-SNS-12-02", "name": "六轴惯性传感器", "model": "CS-IMU-06",
-     "purchasePrice": 17.06, "supplierId": 1, "minOrderQuantity": 200, "leadTimeDays": 7},
+     "purchasePrice": 17.06, "unit": "片", "supplierId": 1, "minOrderQuantity": 200, "leadTimeDays": 7},
 ]
 SUPPLIERS = {
     6: {"id": 6, "name": "云栈供应链", "creditRating": "A", "status": 1},
@@ -47,7 +47,7 @@ class ProcurementCompareTests(unittest.TestCase):
         self.assertEqual([item["partId"] for item in first["candidates"]],
                          [item["partId"] for item in second["candidates"]])
         self.assertEqual(first["decisionId"], second["decisionId"])
-        self.assertEqual(first["policyVersion"], "supplier-score-v1")
+        self.assertEqual(first["policyVersion"], "supplier-score-v2")
         self.assertEqual(sum(first["scoreWeights"].values()), 100)
 
     def test_inactive_supplier_and_moq_fail_before_recommendation(self):

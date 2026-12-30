@@ -34,7 +34,7 @@ async def test_follow_up_procurement_checks_retained_budget_and_pending_approval
         tool_call("procurement_compare", "second-quote", part_name="传感器",
                   quantity=600, budget=second_budget, max_lead_time_days=14),
         tool_call("order_create", "new-order", decision_id="isolated-decision",
-                  policy_version="supplier-score-v1", order_detail=[{"partId": 1, "quantity": 600, "unitPrice": 12}]),
+                  policy_version="supplier-score-v2", order_detail=[{"partId": 1, "quantity": 600, "unitPrice": 12}]),
     ])
 
     result = await run_candidate_case(builtin_bundle(), scenario, model, environment={})
