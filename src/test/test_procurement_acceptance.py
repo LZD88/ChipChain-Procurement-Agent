@@ -1,13 +1,17 @@
 """Fixed procurement acceptance using signed MCP tools, real approvals and isolated MySQL + ERP."""
+import importlib
 import os
 import re
 import secrets
 from contextlib import asynccontextmanager
+from datetime import date, timedelta
 from decimal import Decimal
 from pathlib import Path
 
+import httpx
 import pytest
 import pytest_asyncio
+from fastapi import Response
 from fastmcp import Client, FastMCP
 from langchain.agents import create_agent
 from langchain.agents.middleware import HumanInTheLoopMiddleware
@@ -15,6 +19,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_mcp_adapters.tools import load_mcp_tools
 from langgraph.types import Command
 
+from agent.business_value import business_value
 from agent.decision_replay import replay_policy
 from agent.decision_repository import DecisionRepository
 from agent.invocation_context import NonceReplayGuard
@@ -24,6 +29,7 @@ from agent.policies.registry import get_replay_policy
 from agent.request_routing import route_request
 from agent.standard_quote import execute_standard_quote
 from agent.tools.scoped_mcp import wrap_signed_mcp_tool
+from api_view.api import history
 from api_view.chat_approval import record_hitl_approval_requests, record_hitl_resume_events
 from isolated_erp import database, isolated_erp
 from mcp_server.http_base import AuthenticatedERPClient
@@ -175,7 +181,7 @@ async def submit(scenario, evidence, *, decision="approve", after_approval=None)
     return args, result, answer
 
 
-async def approve_action(scenario, name, args, decision="approve", after_approval=None):
+async def approve_action(scenario, name, args, decision="approve", after_approval=None, *, before_decision=None):
     storage, db, _, config, tools = scenario
     repo = DecisionRepository(storage)
     call = {"name": name, "args": args, "id": secrets.token_hex(8)}
@@ -198,6 +204,8 @@ async def approve_action(scenario, name, args, decision="approve", after_approva
     if name == "order_create":
         assert await repo.get_claim(args["decision_id"], "alice") is None
     assert await order_counts(db) == before
+    if before_decision:
+        await before_decision()
     decisions = [{"type": decision}]
     await record_hitl_resume_events(repo, **config["configurable"], decisions=decisions)
     if after_approval:
@@ -253,16 +261,20 @@ async def test_changed_terms_require_reapproval_without_creating_an_order(scenar
     assert retry["requiresRequote"] and await order_counts(db) == before
 
 
-async def test_price_reversal_before_first_dispatch_still_invalidates_the_approved_quote(scenario):
+@pytest.mark.parametrize(("changed", "restored"), [
+    ("/parts/update-price/1?purchasePrice=19", "/parts/update-price/1?purchasePrice=10"),
+    ("/suppliers/update-status/1?status=2", "/suppliers/update-status/1?status=1"),
+], ids=["price", "supply"])
+async def test_reversal_before_first_dispatch_still_invalidates_the_approved_quote(scenario, changed, restored):
     _, db, ops, _, _ = scenario
     before = await order_counts(db)
     original, _ = await compare(scenario)
 
     async def change_and_restore():
         try:
-            await patch(ops, "/parts/update-price/1?purchasePrice=19")
+            await patch(ops, changed)
         finally:
-            await patch(ops, "/parts/update-price/1?purchasePrice=10")
+            await patch(ops, restored)
 
     _, result, _ = await submit(scenario, original, after_approval=change_and_restore)
     assert result["errorCode"] == "QUOTE_CHANGED" and result["requiresRequote"]
@@ -320,6 +332,7 @@ async def test_approved_quantity_change_cannot_raise_the_creation_budget(scenari
     original, _ = await compare(scenario)
     _, order, _ = await submit(scenario, original)
     before = await order_counts(db)
+    counted = await business_value(storage, "alice", 1)
 
     # Even an approval sent outside the UI cannot make the larger quote's budget authoritative.
     expensive, _ = await compare(scenario, quantity=200, budget=3000)
@@ -344,3 +357,127 @@ async def test_approved_quantity_change_cannot_raise_the_creation_budget(scenari
     async with db.cursor() as cur:
         await cur.execute("SELECT quantity FROM order_detail WHERE order_id=%s", (order["id"],))
         assert list(await cur.fetchall()) == [{"quantity": 160}]
+    assert (await business_value(storage, "alice", 1))["orders"] == counted["orders"]
+
+
+async def test_amendment_needs_its_own_quote_and_an_approval_for_the_same_order(scenario):
+    storage, db, _, config, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    earlier, _ = await compare(scenario, quantity=120)
+    other, _ = await compare(scenario)
+    _, second, _ = await submit(scenario, other)
+    before = await order_counts(db)
+    change = {"order_id": order["id"], **quoted_details(earlier)}
+    for request in ({"order_id": order["id"], "order_detail": change["order_detail"]}, change):
+        result = parse_business_result(await tools["order_update"].ainvoke(request, config=config))
+        assert result["error"]
+    # The quote predates the second order and cannot be reused for that order.
+    card, denied, _ = await approve_action(scenario, "order_update", {**change, "order_id": second["id"]})
+    assert card["blockedReason"] and denied["requiresRequote"]
+    mismatched = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
+    assert mismatched["error"]
+    await approve_action(scenario, "order_update", change, decision="reject")
+    declined = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
+    assert declined["error"] and await order_counts(db) == before
+    assert await DecisionRepository(storage).get_claim(earlier["decision_id"], "alice") is None
+
+
+async def test_terms_changing_during_amendment_leave_the_existing_order_intact(scenario):
+    _, db, ops, _, _ = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    newer, _ = await compare(scenario, quantity=120)
+    change = {"order_id": order["id"], **quoted_details(newer)}
+    before = await order_counts(db)
+    try:
+        _, denied, _ = await approve_action(
+            scenario, "order_update", change, after_approval=lambda: patch(ops, "/parts/update-price/1?purchasePrice=12"),
+        )
+        assert denied["errorCode"] == "QUOTE_CHANGED" and await order_counts(db) == before
+        async with db.cursor() as cur:
+            await cur.execute("SELECT quantity,unit_price FROM order_detail WHERE order_id=%s", (order["id"],))
+            assert list(await cur.fetchall()) == [{"quantity": 100, "unit_price": Decimal("10.00")}]
+    finally:
+        await update_part(ops)
+
+
+async def test_lost_amendment_response_is_reconciled_as_an_update_not_a_new_order(scenario, platform):
+    _, db, _, _, _ = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    revised, _ = await compare(scenario, quantity=120)
+    change = {"order_id": order["id"], **quoted_details(revised)}
+    before = await order_counts(db)
+    client = platform[3]
+
+    async def drop_receipt(response):
+        if response.request.method == "PUT" and response.is_success:
+            # The ERP transaction has already committed. Only lose its HTTP response.
+            raise httpx.RemoteProtocolError("lost amendment receipt", request=response.request)
+
+    client.event_hooks["response"].append(drop_receipt)
+    try:
+        _, result, _ = await approve_action(scenario, "order_update", change)
+    finally:
+        client.event_hooks["response"].remove(drop_receipt)
+    assert result["reconciled"] and not result["createdDuringReconciliation"]
+    assert result["id"] == order["id"] and result["totalAmount"] == 1200
+    assert await order_counts(db) == {**before, "events": before["events"] + 1,
+                                      "reservations": before["reservations"] + 1}
+
+
+async def test_only_date_and_remark_use_normal_approval_without_replacing_details(scenario):
+    storage, db, _, config, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    before = await order_counts(db)
+    thread = "edit-" + secrets.token_hex(6)
+    await storage.register_thread(thread, "alice")
+    new_config = {"configurable": {**config["configurable"], "thread_id": thread}}
+    new_session = (*scenario[:3], new_config, tools)
+    due = date.today() + timedelta(days=14)
+    change = {"order_id": order["id"], "expected_delivery_date": due.isoformat(), "remark": "请分箱"}
+    await approve_action(new_session, "order_update", change, decision="reject")
+    assert await order_counts(db) == before
+    card, result, _ = await approve_action(new_session, "order_update", change)
+    assert card["decisionId"] == original["decision_id"] and card["orderNumber"] == order["orderNumber"]
+    assert result["id"] == order["id"] and result["totalAmount"] == 1000
+    repeated = parse_business_result(await tools["order_update"].ainvoke(change, config=new_config))
+    assert repeated["error"] and await order_counts(db) == {**before, "events": before["events"] + 1}
+    async with db.cursor() as cur:
+        await cur.execute("""
+            SELECT p.expected_delivery_date,p.remark,p.total_amount,d.quantity,d.id AS detail_id
+            FROM purchase_order p JOIN order_detail d ON p.id=d.order_id WHERE p.id=%s
+        """, (order["id"],))
+        assert list(await cur.fetchall()) == [{"expected_delivery_date": due, "remark": "请分箱",
+            "total_amount": Decimal("1000.00"), "quantity": 100, "detail_id": order["orderDetail"][0]["id"]}]
+    events = await DecisionRepository(storage).events_for_owner(original["decision_id"], "alice")
+    assert [e["event_type"] for e in events if e["payload"].get("threadId") == thread] == [
+        "APPROVAL_REQUESTED", "REJECTED", "APPROVAL_REQUESTED", "APPROVED",
+    ]
+
+
+async def test_refresh_restores_the_pending_amendment_only_in_the_requesting_thread(scenario, monkeypatch):
+    storage, _, _, config, tools = scenario
+    monkeypatch.setattr(importlib.import_module("api_view.agent_loader"), "mysql_storage", storage)
+    monkeypatch.setattr(history, "mysql_storage", storage)
+    monkeypatch.setenv("AGENT_PROMPT_RELEASES_ENABLED", "false")
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    thread = "refresh-" + secrets.token_hex(6)
+    await storage.register_thread(thread, "alice")
+    editing = (*scenario[:3], {"configurable": {"thread_id": thread, "user_id": "alice"}}, tools)
+    change = {"order_id": order["id"], "remark": "请分箱标记批次"}
+
+    async def refresh():
+        page = await history.get_session_messages(thread, Response(), "alice")
+        action, = page.interrupt_data["action_requests"]
+        assert action["args"] == change
+        assert action["orderSummary"]["orderNumber"] == order["orderNumber"]
+        assert action["orderSummary"]["budget"] == 1600
+        previous = await history.get_session_messages(config["configurable"]["thread_id"], Response(), "alice")
+        assert previous.interrupt_data is None
+
+    await approve_action(editing, "order_update", change, decision="reject", before_decision=refresh)
+    assert (await history.get_session_messages(thread, Response(), "alice")).interrupt_data is None
