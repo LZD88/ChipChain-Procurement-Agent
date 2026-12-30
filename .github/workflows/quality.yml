@@ -16,7 +16,7 @@ jobs:
       run:
         working-directory: frontend
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: ./.github/actions/python-audit
   mysql-regression:
     runs-on: ubuntu-latest
@@ -60,7 +60,7 @@ jobs:
       LANGFUSE_ENABLED: 'false'
       LLM_GATEWAY_ENABLED: 'false'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -116,23 +116,23 @@ jobs:
           --health-cmd="mysqladmin ping -h 127.0.0.1 -pci-disposable-evaluation"
           --health-interval=10s --health-timeout=5s --health-retries=12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: LZD88/ChipSupply-Procurement-Platform
           ref: main
           path: peers/erp
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: LZD88/ChipSupply-Observability
           ref: main
           path: peers/center
           sparse-checkout: contracts
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           repository: LZD88/DeepAgents-Backend-Lab
           ref: main
