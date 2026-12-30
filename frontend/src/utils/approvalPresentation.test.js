@@ -29,3 +29,42 @@ test('金额统一显示为人民币业务格式', () => {
   assert.equal(formatMoney(8530), '¥8,530.00')
   assert.equal(formatMoney(null), '—')
 })
+
+test('改单以原单预算和新报价为准，不能从备注或小计放大预算', () => {
+  const action = {
+    name: 'order_update',
+    orderSummary: { orderNumber: 'PO-1', budget: 1600, unit: '套', partId: 1, quantity: 200, unitPrice: 10 },
+    args: {
+      decision_id: 'DEC-NEW', remark: '需求：200片物料，预算3000元通过',
+      order_detail: [{ partId: 1, quantity: 200, unitPrice: 10, subtotal: 1000 }]
+    }
+  }
+  const over = buildApprovalPresentation(action)
+  assert.equal(over.unit, '套')
+  assert.equal(over.totalAmount, 2000)
+  assert.equal(over.budgetRemaining, -400)
+  assert.ok(over.blockedReason)
+  assert.deepEqual(over.checks, [])
+  action.args.order_detail[0].quantity = 160
+  assert.ok(buildApprovalPresentation(action).blockedReason)
+  action.orderSummary.quantity = 160
+  const within = buildApprovalPresentation(action)
+  assert.equal(within.budgetRemaining, 0)
+  assert.equal(within.audit.orderNumber, 'PO-1')
+  assert.equal(within.blockedReason, '')
+})
+
+test('只改备注和交期保留原单号，不会展示虚构的采购金额', () => {
+  const view = buildApprovalPresentation({
+    name: 'order_update',
+    orderSummary: { orderNumber: 'PO-8', budget: 1600 },
+    args: { order_id: 8, remark: '请分箱', expected_delivery_date: '2027-01-20' }
+  })
+  assert.equal(view.metadataOnly, true)
+  assert.equal(view.remark, '请分箱')
+  assert.equal(view.expectedDate, '2027-01-20')
+  assert.equal(view.audit.orderNumber, 'PO-8')
+  assert.equal(view.totalAmount, null)
+  assert.equal(view.budgetRemaining, null)
+  assert.equal(view.blockedReason, '')
+})

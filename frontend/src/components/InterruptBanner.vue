@@ -48,67 +48,74 @@
         <div class="approval-heading-icon">✓</div>
         <div>
           <div class="approval-eyebrow">人工审批节点</div>
-          <h2>确认采购方案</h2>
-          <p>系统已完成供应商比价与规则校验，请核对业务信息后决定是否创建订单。</p>
+          <h2>{{ multiple ? '确认采购申请' : creating ? '确认采购方案' : '确认订单变更' }}</h2>
+          <p>{{ multiple ? '请逐项核对，确认或拒绝会同时处理下列所有申请。' : creating ? '请核对报价和采购明细。' : '请核对原订单号和本次修改内容。' }}</p>
         </div>
       </div>
 
       <div class="approval-body">
         <div
-          v-for="(action, idx) in interruptData.action_requests"
+          v-for="(view, idx) in approvals"
           :key="idx"
           class="approval-card"
         >
           <div class="approval-card-header">
             <div>
-              <span class="approval-status">等待确认</span>
-              <h3>{{ approvalView(action).title }}</h3>
-              <p>{{ approvalView(action).subtitle }}</p>
+              <span class="approval-status">{{ view.blockedReason ? '无法提交' : '等待确认' }}</span>
+              <h3>{{ view.title }}</h3>
+              <strong v-if="!view.isCreate" class="original-number">原单 {{ view.audit.orderNumber }}</strong>
+              <p>{{ view.subtitle }}</p>
             </div>
-            <div class="amount-block">
-              <span>订单总额</span>
-              <strong>{{ formatMoney(approvalView(action).totalAmount) }}</strong>
-              <small v-if="approvalView(action).budget !== null">
-                预算 {{ formatMoney(approvalView(action).budget) }} ·
-                结余 {{ formatMoney(approvalView(action).budgetRemaining) }}
+            <div v-if="!view.metadataOnly" class="amount-block">
+              <span>{{ view.isCreate ? '订单总额' : '变更后总额' }}</span>
+              <strong>{{ formatMoney(view.totalAmount) }}</strong>
+              <small v-if="view.budget !== null">
+                {{ view.isCreate ? '预算' : '原预算' }} {{ formatMoney(view.budget) }} ·
+                <b v-if="view.budgetRemaining < 0" class="over-budget">超出 {{ formatMoney(-view.budgetRemaining) }}</b>
+                <span v-else>结余 {{ formatMoney(view.budgetRemaining) }}</span>
               </small>
             </div>
           </div>
 
-          <div class="business-grid">
+          <p v-if="view.blockedReason" class="approval-warning" role="alert">{{ view.blockedReason }} 请先拒绝本次申请。</p>
+          <div v-if="!view.isCreate" class="change-details">
+            <p v-if="view.expectedDate">预计交期 <strong>{{ view.expectedDate }}</strong></p>
+            <p v-if="view.remark !== null">订单备注 <strong>{{ view.remark || '清空备注' }}</strong></p>
+          </div>
+          <div v-if="!view.metadataOnly" class="business-grid">
             <div class="business-item business-item-wide">
               <span>推荐供应商</span>
-              <strong>{{ approvalView(action).supplier }}</strong>
-              <small v-if="approvalView(action).score !== null">综合评分 {{ approvalView(action).score }} 分</small>
+              <strong>{{ view.supplier }}</strong>
+              <small v-if="view.score !== null">综合评分 {{ view.score }} 分</small>
             </div>
             <div class="business-item">
               <span>采购数量</span>
-              <strong>{{ approvalView(action).quantity || '—' }} <small>片</small></strong>
+              <strong>{{ view.quantity || '—' }} <small>{{ view.unit || '单位待核对' }}</small></strong>
             </div>
             <div class="business-item">
-              <span>预计交付</span>
-              <strong>{{ approvalView(action).leadTimeDays !== null ? `${approvalView(action).leadTimeDays} 天` : '—' }}</strong>
-              <small v-if="approvalView(action).expectedDate">目标日期 {{ approvalView(action).expectedDate }}</small>
+              <span>标准交期</span>
+              <strong>{{ view.leadTimeDays !== null ? `${view.leadTimeDays} 天` : '—' }}</strong>
+              <small v-if="view.isCreate && view.expectedDate">目标日期 {{ view.expectedDate }}</small>
             </div>
           </div>
 
-          <div class="material-panel" v-if="approvalView(action).items.length">
+          <div class="material-panel" v-if="view.items.length">
             <div class="section-heading">
               <div>
                 <span>采购明细</span>
-                <strong>{{ approvalView(action).partName }}</strong>
+                <strong>{{ view.partName }}</strong>
               </div>
-              <span class="line-count">{{ approvalView(action).items.length }} 项</span>
+              <span class="line-count">{{ view.items.length }} 项</span>
             </div>
-            <div class="material-row" v-for="item in approvalView(action).items" :key="item.index">
+            <div class="material-row" v-for="item in view.items" :key="item.index">
               <div class="material-index">{{ item.index }}</div>
               <div class="material-name">
                 <strong>{{ item.name }}</strong>
-                <small>内部物料编号已收起，可在审计信息中查看</small>
+                <small v-if="view.partCode">物料编码 {{ view.partCode }}</small>
               </div>
               <div class="material-metric">
                 <span>数量</span>
-                <strong>{{ item.quantity }} 片</strong>
+                <strong>{{ item.quantity }} {{ view.unit }}</strong>
               </div>
               <div class="material-metric">
                 <span>单价</span>
@@ -121,8 +128,8 @@
             </div>
           </div>
 
-          <div class="rule-checks" v-if="approvalView(action).checks.length">
-            <span class="rule-check" v-for="check in approvalView(action).checks" :key="check.label">
+          <div class="rule-checks" v-if="view.checks.length">
+            <span class="rule-check" v-for="check in view.checks" :key="check.label">
               <i>✓</i>{{ check.label }}
             </span>
           </div>
@@ -133,11 +140,11 @@
               <small>仅供管理员和问题排查使用</small>
             </summary>
             <dl>
-              <div><dt>决策编号</dt><dd>{{ approvalView(action).audit.decisionId }}</dd></div>
-              <div><dt>规则版本</dt><dd>{{ approvalView(action).audit.policyVersion }}</dd></div>
-              <div><dt>内部物料 ID</dt><dd>{{ approvalView(action).audit.partIds }}</dd></div>
-              <div><dt>申请人</dt><dd>{{ approvalView(action).audit.applicant }}</dd></div>
-              <div><dt>订单编号</dt><dd>{{ approvalView(action).audit.orderNumber }}</dd></div>
+              <div><dt>决策编号</dt><dd>{{ view.audit.decisionId }}</dd></div>
+              <div><dt>规则版本</dt><dd>{{ view.audit.policyVersion }}</dd></div>
+              <div><dt>内部物料 ID</dt><dd>{{ view.audit.partIds }}</dd></div>
+              <div><dt>申请人</dt><dd>{{ view.audit.applicant }}</dd></div>
+              <div><dt>订单编号</dt><dd>{{ view.audit.orderNumber }}</dd></div>
             </dl>
           </details>
         </div>
@@ -147,7 +154,7 @@
         <span class="impact-icon">i</span>
         <div>
           <strong>确认后的影响</strong>
-          <p>仅创建“待审核”采购订单，不会直接向供应商下单、付款或扣减库存；后续状态仍需采购人员在供应链平台审核。</p>
+          <p>{{ multiple ? '按上方各项申请创建或修改待审核订单。' : creating ? '仅创建一张待审核采购单。' : '仅更新原待审核采购单。' }}仍需采购人员在 ERP 审核，不会直接付款或扣减库存。</p>
         </div>
       </div>
 
@@ -157,14 +164,14 @@
           @click="handleDecision('reject')"
           :disabled="submitting"
         >
-          {{ submitting ? '处理中...' : '暂不创建' }}
+          {{ submitting ? '处理中...' : creating && !multiple ? '暂不创建' : '拒绝申请' }}
         </button>
         <button
           class="submit-btn approve-btn"
           @click="handleDecision('approve')"
-          :disabled="submitting"
+          :disabled="submitting || blocked"
         >
-          {{ submitting ? '正在提交...' : '确认创建待审核订单' }}
+          {{ submitting ? '正在提交...' : multiple ? `确认以上 ${approvals.length} 项申请` : creating ? '确认创建待审核订单' : '确认修改原订单' }}
         </button>
       </div>
     </template>
@@ -185,7 +192,7 @@
 </template>
 
 <script setup>
-import { ref } from 'vue'
+import { computed, ref } from 'vue'
 import { buildApprovalPresentation, formatMoney } from '../utils/approvalPresentation.js'
 
 const props = defineProps({
@@ -197,6 +204,10 @@ const emit = defineEmits(['resume'])
 
 const supplementText = ref('')
 const supplementInputRef = ref(null)
+const approvals = computed(() => (props.interruptData.action_requests || []).map(buildApprovalPresentation))
+const multiple = computed(() => approvals.value.length > 1)
+const creating = computed(() => approvals.value.every(view => view.isCreate))
+const blocked = computed(() => approvals.value.some(view => view.blockedReason))
 
 // ============================================================
 // 数据补充 — 提交
@@ -213,8 +224,8 @@ function handleSupplement() {
 // ============================================================
 
 function handleDecision(decisionType) {
-  if (props.submitting) return
-  emit('resume', { decisions: [{ type: decisionType }] })
+  if (props.submitting || (decisionType === 'approve' && blocked.value)) return
+  emit('resume', { decisions: approvals.value.map(() => ({ type: decisionType })) })
 }
 
 // ============================================================
@@ -229,10 +240,6 @@ function formatCollectedData(data) {
   } catch {
     return String(data)
   }
-}
-
-function approvalView(action) {
-  return buildApprovalPresentation(action)
 }
 
 // CSS class
@@ -262,6 +269,11 @@ const bannerClass = {
 }
 
 .banner-approval {
+  container-type: inline-size;
+  max-height: 76dvh;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-bottom: 96px;
   border: 1px solid #dbe6ef;
   background: linear-gradient(180deg, #f8fbfd 0%, #ffffff 34%);
   box-shadow: 0 18px 50px rgba(15, 49, 71, 0.12);
@@ -348,6 +360,24 @@ const bannerClass = {
   font-size: 18px;
 }
 
+.original-number, .change-details p {
+  display: block;
+  margin: 8px 0;
+  color: #294957;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.change-details:not(:empty) { padding: 8px 22px; }
+.change-details strong { padding-left: 6px; white-space: pre-wrap; }
+.over-budget, .approval-warning { color: #9f3217; }
+.approval-warning {
+  margin: 14px 22px;
+  padding: 12px;
+  background: #fff3ed;
+  border-radius: 8px;
+  font-size: 14px;
+}
+
 .approval-card-header p {
   max-width: 620px;
   margin: 7px 0 0;
@@ -381,7 +411,7 @@ const bannerClass = {
 .amount-block small,
 .business-item small,
 .material-name small {
-  color: #8496a0;
+  color: #526b79;
   font-size: 12px;
 }
 
@@ -785,6 +815,9 @@ const bannerClass = {
 }
 
 .interrupt-actions {
+  position: sticky;
+  bottom: 0;
+  background: #fff;
   display: flex;
   gap: 12px;
   padding: 18px 26px 24px;
@@ -795,6 +828,9 @@ const bannerClass = {
 
 @media (max-width: 760px) {
   .interrupt-banner { margin: 10px 12px; }
+}
+
+@container (max-width: 760px) {
   .approval-heading, .approval-body { padding-left: 16px; padding-right: 16px; }
   .approval-card-header { flex-direction: column; }
   .amount-block { min-width: 0; text-align: left; }
