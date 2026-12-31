@@ -29,6 +29,7 @@ from agent.policies.registry import get_replay_policy
 from agent.request_routing import route_request
 from agent.standard_quote import execute_standard_quote
 from agent.tools.scoped_mcp import wrap_signed_mcp_tool
+from api_view import chat_erp_recovery
 from api_view.api import history
 from api_view.chat_approval import record_hitl_approval_requests, record_hitl_resume_events
 from isolated_erp import database, isolated_erp
@@ -68,7 +69,12 @@ async def platform():
             options = dict(base_url=erp.url, password=erp.password, trust_env=False, timeout=12)
             async with (AuthenticatedERPClient(username="ops_user_1", **options) as ops,
                         AuthenticatedERPClient(username="procurement_agent", **options) as agent):
-                yield storage, erp.db, ops, agent
+                with pytest.MonkeyPatch.context() as settings_patch:
+                    settings_patch.setattr(chat_erp_recovery, "JAVA_API_BASE_URL", erp.url)
+                    settings_patch.setattr(chat_erp_recovery, "JAVA_API_USERNAME", "procurement_agent")
+                    settings_patch.setattr(chat_erp_recovery, "JAVA_API_PASSWORD", erp.password)
+                    settings_patch.setenv("NO_PROXY", "localhost,127.0.0.1")
+                    yield storage, erp.db, ops, agent
         finally:
             await storage.close()
 
@@ -381,6 +387,50 @@ async def test_amendment_needs_its_own_quote_and_an_approval_for_the_same_order(
     declined = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
     assert declined["error"] and await order_counts(db) == before
     assert await DecisionRepository(storage).get_claim(earlier["decision_id"], "alice") is None
+
+
+async def test_delayed_amendment_cannot_overwrite_a_later_approval(scenario):
+    storage, db, _, _, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    earlier, _ = await compare(scenario, quantity=120)
+    before = await order_counts(db)
+
+    async def approve_later():
+        thread = "later-" + secrets.token_hex(6)
+        await storage.register_thread(thread, "alice")
+        other = (*scenario[:3], {"configurable": {"thread_id": thread, "user_id": "alice"}}, tools)
+        newer, _ = await compare(other, quantity=140)
+        _, success, _ = await approve_action(other, "order_update", {"order_id": order["id"], **quoted_details(newer)})
+        assert success["totalAmount"] == 1400
+
+    _, denied, _ = await approve_action(scenario, "order_update", {"order_id": order["id"], **quoted_details(earlier)},
+                                       after_approval=approve_later)
+    assert denied["errorCode"] == "ORDER_REVISION_CONFLICT" and denied["requiresReapproval"]
+    assert await order_counts(db) == {**before, "events": before["events"] + 1,
+                                      "reservations": before["reservations"] + 1}
+    async with db.cursor() as cur:
+        await cur.execute("SELECT quantity FROM order_detail WHERE order_id=%s", (order["id"],))
+        assert list(await cur.fetchall()) == [{"quantity": 140}]
+
+
+async def test_renumbered_order_uses_current_number_for_approval_receipt_and_retry(scenario):
+    storage, db, ops, config, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    number = "ERP-" + secrets.token_hex(8)
+    response = await ops.put(f"/orders/update/{order['id']}", json={"orderNumber": number})
+    assert response.json()["code"] == 200
+    newer, _ = await compare(scenario, quantity=120)
+    change = {"order_id": order["id"], **quoted_details(newer)}
+    card, result, _ = await approve_action(scenario, "order_update", change)
+    assert card["orderNumber"] == result["orderNumber"] == number
+    assert result["id"] == order["id"] and result["totalAmount"] == 1200
+    claim = await DecisionRepository(storage).get_claim(newer["decision_id"], "alice")
+    assert claim["claim_state"] == "SUCCEEDED" and claim["order_number"] == number
+    counts = await order_counts(db)
+    replay = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
+    assert replay["replayed"] and replay["orderNumber"] == number and await order_counts(db) == counts
 
 
 async def test_terms_changing_during_amendment_leave_the_existing_order_intact(scenario):

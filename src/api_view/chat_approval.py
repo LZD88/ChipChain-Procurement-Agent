@@ -5,6 +5,7 @@ import json
 
 from agent.decision_repository import DecisionRepository
 from agent.order_amendment import amendment_digest, amendment_problem
+from api_view.chat_erp_recovery import read_approval_order
 
 
 def approval_action_identity(action: dict, thread_id: str, index: int, *, interrupt_id: str | None = None) -> dict | None:
@@ -44,10 +45,8 @@ def _order_summary(evidence: dict, original: dict | None, args: dict) -> dict:
     summary["budget"] = original["budget"] if original else (evidence.get("request") or {}).get("budget")
     summary["decisionId"] = evidence["decision_id"]
     summary["policyVersion"] = evidence.get("policy_version")
-    if original:
-        summary["orderNumber"] = original["order_number"]
-        if args.get("order_detail") is not None:
-            summary["blockedReason"] = amendment_problem(original, evidence, candidate)
+    if original and args.get("order_detail") is not None:
+        summary["blockedReason"] = amendment_problem(original, evidence, candidate)
     return summary
 
 
@@ -77,8 +76,9 @@ async def record_hitl_approval_requests(
         if not evidence or (approval["decision_id"] and evidence.get("thread_id") != thread_id):
             raise RuntimeError("订单审批引用的采购决策不属于当前会话")
         summary = _order_summary(evidence, original, args)
-        action["orderSummary"] = summary
-        await repository.append_event(
+        if original:
+            summary.update(await read_approval_order(args["order_id"]))
+        appended = await repository.append_event(
             decision_id,
             user_id,
             "APPROVAL_REQUESTED",
@@ -93,6 +93,15 @@ async def record_hitl_approval_requests(
                 **(prompt_metadata or {}),
             },
         )
+        if original and not appended:
+            # An interrupt recovered after a restart must show exactly what was saved.
+            pending = await repository.pending_approvals_for_thread(thread_id, user_id)
+            summary = next((row["payload"].get("orderSummary") for row in pending
+                            if row["decision_id"] == decision_id
+                            and row["payload"].get("approvalRequestId") == approval["approval_id"]), None)
+            if not summary:
+                raise RuntimeError("改单审批已处理或无法恢复，请重新核对订单。")
+        action["orderSummary"] = summary
         recorded += 1
     return recorded
 
@@ -117,6 +126,7 @@ async def record_hitl_resume_events(
         if not approval_id:
             raise ValueError("审批请求缺少可验证标识")
         decision_type = decision["type"]
+        summary = approval["payload"].get("orderSummary") or {}
         appended = await repository.append_event(
             approval["decision_id"],
             user_id,
@@ -127,6 +137,7 @@ async def record_hitl_resume_events(
                 "approvalRequestId": approval_id,
                 "threadId": thread_id,
                 "decision": decision_type,
+                **{key: summary[key] for key in ("orderNumber", "orderRevision") if key in summary},
                 **{key: value for key, value in (approval.get("payload") or {}).items()
                    if key in {"action", "amendmentDigest", "promptVersion", "promptFingerprint", "promptReleaseRevision"}},
             },

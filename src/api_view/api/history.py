@@ -269,7 +269,10 @@ async def _pending_interrupt_data(thread_id: str, user_id: str, *, storage=None)
     for action, (decision, key), row in zip(actions, expected, pending, strict=True):
         if (decision and decision != row["decision_id"]) or key != row["payload"].get("approvalRequestId"):
             return None
-        display.append({**action, "orderSummary": row["payload"].get("orderSummary") or {}})
+        summary = row["payload"].get("orderSummary") or {}
+        if action.get("name") == "order_update" and type(summary.get("orderRevision")) is not int:
+            summary = {**summary, "blockedReason": "旧申请缺少订单版本，请重新发起修改并确认。"}
+        display.append({**action, "orderSummary": summary})
     return {
         **event, "interrupt_type": "hitl_approval", "action_requests": display,
         "review_configs": value.get("review_configs", []),

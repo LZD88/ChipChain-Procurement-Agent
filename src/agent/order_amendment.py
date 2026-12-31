@@ -31,13 +31,13 @@ def amendment_digest(args: dict) -> str:
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
-def approved_amendment(events: list[dict], thread: str, digest: str) -> str | None:
+def approved_amendment(events: list[dict], thread: str, digest: str) -> dict | None:
     """A newer request or rejection in the same thread supersedes the earlier approval."""
     for event in reversed(events):
         payload = event.get("payload") or {}
         if payload.get("threadId") != thread or payload.get("action") != "order_update":
             continue
         if event["event_type"] == "APPROVED" and payload.get("amendmentDigest") == digest:
-            return payload["approvalRequestId"]
+            return payload
         return None
     return None

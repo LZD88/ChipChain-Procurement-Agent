@@ -1,4 +1,4 @@
-"""Verify an ERP dispatch that outlived its original chat process."""
+"""Read ERP order identities for approvals and recover interrupted dispatches."""
 
 import asyncio
 from dataclasses import dataclass
@@ -30,13 +30,38 @@ def _open_erp_client() -> httpx.AsyncClient | None:
     )
 
 
+async def read_approval_order(order_id: int) -> dict:
+    """Only call after verifying ownership. Never substitute an old number or a newer approval."""
+    client = _open_erp_client()
+    if client is None:
+        raise RuntimeError("未配置 ERP 服务账号，无法核对原单。")
+    try:
+        async with client, asyncio.timeout(10):
+            response = await client.get(f"/orders/get/{order_id}")
+            response.raise_for_status()
+            payload = response.json()
+    except (httpx.HTTPError, TimeoutError, RuntimeError, ValueError) as exc:
+        raise RuntimeError("无法读取 ERP 最新订单，未发起修改。请稍后重试。") from exc
+    order = payload.get("data") if isinstance(payload, dict) and payload.get("code") == 200 else None
+    if not isinstance(order, dict) or type(order.get("id")) is not int or order["id"] != order_id:
+        raise RuntimeError("无法核对 ERP 原单，未发起修改。")
+    number, revision = order.get("orderNumber"), order.get("orderRevision")
+    if not isinstance(number, str) or not number.strip() or type(revision) is not int or revision < 0:
+        raise RuntimeError("缺少 ERP 订单号或版本，请核对订单协议及数据库迁移。")
+    snapshot = {"orderNumber": number, "orderRevision": revision}
+    if order.get("status") != 1:
+        snapshot["blockedReason"] = "订单已不在待审核状态，无法修改。"
+    return snapshot
+
+
 async def recover_erp_outcome(
     storage: MySQLStorage, *, user_id: str, thread_id: str, diagnostic_id: str,
 ) -> ERPRecoveryResult | None:
     """Resolve a single proven dispatch using the original ERP idempotency key."""
     async with storage.cursor() as cur:
         await cur.execute(
-            "SELECT c.decision_id, c.claim_token, c.claim_state, c.order_id, c.order_number, "
+            "SELECT c.decision_id, c.claim_token, c.claim_state, c.order_id, c.order_number, c.idempotency_key, "
+            "e.payload_json->>'$.orderRequest.orderId' AS dispatched_id, "
             "JSON_UNQUOTE(JSON_EXTRACT(e.payload_json, '$.orderNumber')) AS dispatched_order "
             "FROM procurement_decisions d "
             "JOIN procurement_decision_claims c ON c.decision_id = d.decision_id "
@@ -59,7 +84,10 @@ async def recover_erp_outcome(
     claim = claims[0]
     decision_id, order_number = claim["decision_id"], claim["dispatched_order"]
     unresolved = ERPRecoveryResult("needs_review", decision_id=decision_id, order_number=order_number)
-    if claim["order_number"] not in (None, order_number):
+    amendment = claim["idempotency_key"].startswith("agent-update:")
+    if amendment and not (claim["dispatched_id"] or "").isdigit():
+        return unresolved
+    if not amendment and claim["order_number"] not in (None, order_number):
         return unresolved
 
     repository = DecisionRepository(storage)
@@ -84,7 +112,9 @@ async def recover_erp_outcome(
 
     current = await repository.get_claim(decision_id, user_id)
     if (current and current["claim_token"] == claim["claim_token"] and current["claim_state"] == "SUCCEEDED"
-            and current["order_number"] == order_number and type(current["order_id"]) is int
-            and current["order_id"] > 0):
-        return ERPRecoveryResult("success", decision_id, current["order_id"], order_number)
+            and current["order_number"] and type(current["order_id"]) is int and current["order_id"] > 0):
+        matches = (str(current["order_id"]) == claim["dispatched_id"] if amendment
+                   else current["order_number"] == order_number)
+        if matches:
+            return ERPRecoveryResult("success", decision_id, current["order_id"], current["order_number"])
     return unresolved

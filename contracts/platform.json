@@ -59,14 +59,15 @@
       "guarantees": ["session.thread_id", "progress.stage", "prompt_version.version", "token.content", "tool_start.tool_call_id", "tool_args.args", "tool_result.tool_call_id", "tool_end.tool_call_id", "interrupt.interrupt_type", "usage", "error.message", "done"]
     },
     "orders.http": {
-      "version": "3.0.0",
+      "version": "4.0.0",
       "operations": [
         "POST /api/orders/create",
         "GET /api/orders/idempotency/{key}",
         "GET /api/procurement/quote-candidates",
+        "GET /api/orders/get/{id}",
         "PUT /api/orders/update/{id}"
       ],
-      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.3", "part-quote-revision", "supplier-quote-revision", "agent.quote", "quote-recheck-before-create", "quote-conflict.409", "agent-amendment-requote", "original-order-budget", "once-per-amendment"]
+      "guarantees": ["Idempotency-Key", "Idempotency-Replayed", "status.ABSENT", "status.PROCESSING", "status.COMPLETED", "order.id", "order.orderNumber", "once-per-key", "orderQuoteVersion.3", "part-quote-revision", "supplier-quote-revision", "agent.quote", "quote-recheck-before-create", "quote-conflict.409", "agent-amendment-requote", "original-order-budget", "once-per-amendment", "order.orderRevision", "agent-edit-revision-conflict.409"]
     },
     "sandbox.files": {
       "version": "1.0.0",

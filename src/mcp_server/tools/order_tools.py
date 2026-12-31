@@ -224,6 +224,8 @@ async def _reconciliation_result(
 def _quote_rejection(payload: dict) -> dict:
     data = payload.get("data")
     code = data.get("reason") if isinstance(data, dict) else None
+    if code == "ORDER_REVISION_CONFLICT":
+        return {"errorCode": code, "requiresReapproval": True, "requiresRequote": True}
     if code in ("QUOTE_REQUIRED", "QUOTE_CHANGED", "QUOTE_EXPIRED", "ORIGINAL_BUDGET_EXCEEDED", "ORIGINAL_ORDER_REQUIRED"):
         return {"errorCode": code, "requiresRequote": True}
     return {}
@@ -240,9 +242,13 @@ async def _send_order(client, request: dict, key: str, trace_id: str, audit_id: 
 
 
 def _matches_order(order, number: str, request: dict) -> bool:
-    return (isinstance(order, dict) and type(order.get("id")) is int and order["id"] > 0
-            and order.get("orderNumber") == number
-            and ("orderId" not in request or request["orderId"] == order["id"]))
+    if not isinstance(order, dict) or type(order.get("id")) is not int or order["id"] <= 0:
+        return False
+    if "orderId" in request:
+        # The immutable ID binds a change to its order, even for pre-upgrade receipts.
+        return (request["orderId"] == order["id"] and isinstance(order.get("orderNumber"), str)
+                and bool(order["orderNumber"].strip()))
+    return order.get("orderNumber") == number
 
 
 async def dispatch_claimed_order(
@@ -353,7 +359,7 @@ async def dispatch_claimed_order(
         owner_user_id,
         claim_token=authorization.claim_token,
         state="SUCCEEDED",
-        order_number=order_number,
+        order_number=data["orderNumber"],
         order_id=data["id"],
         trace_id=resolved_trace,
         erp_audit_ref=audit_ref,
@@ -463,7 +469,7 @@ async def reconcile_ambiguous_order(
                 owner_user_id,
                 claim_token=claim["claim_token"],
                 state="SUCCEEDED",
-                order_number=order_number,
+                order_number=order["orderNumber"],
                 order_id=order["id"],
                 trace_id=resolved_trace,
                 erp_audit_ref=audit_request_id,
@@ -553,7 +559,7 @@ async def reconcile_ambiguous_order(
             owner_user_id,
             claim_token=claim["claim_token"],
             state="SUCCEEDED",
-            order_number=order_number,
+            order_number=order["orderNumber"],
             order_id=order["id"],
             trace_id=resolved_trace,
             erp_audit_ref=audit_ref,
@@ -615,27 +621,38 @@ async def _amend_order(repository: DecisionRepository, client, identity: dict, a
     patch = {key: value for key, value in (
         ("expectedDeliveryDate", args["expected_delivery_date"]), ("remark", args["remark"]),
     ) if value is not None}
+    # Legacy approvals can recover receipts, but must never authorize a fresh write.
+    claim = await repository.get_claim(decision_id, owner) if details is not None else None
+    revision, number = approval.get("orderRevision"), approval.get("orderNumber")
+    if not claim and (type(revision) is not int or revision < 0 or not isinstance(number, str) or not number.strip()):
+        return {"error": "旧申请缺少订单版本，请重新发起修改并确认。", "requiresReapproval": True}
     if details is None:
         # An approval for a note/date cannot be reused to overwrite a later change.
+        approval_id = approval["approvalRequestId"]
         if not await repository.append_event(
                 decision_id, owner, "METADATA_UPDATE_DISPATCHED", actor_user_id=owner,
-                event_key=f"metadata:{approval}", payload={"orderId": order_id, "approvalRequestId": approval}):
+                event_key=f"metadata:{approval_id}",
+                payload={"orderId": order_id, "approvalRequestId": approval_id,
+                         "orderRevision": revision, "orderNumber": number}):
             return {"error": "这次修改已提交，请核对原单。"}
-        response = await client.put(f"/orders/update/{order_id}", json=patch)
+        response = await client.put(f"/orders/update/{order_id}", json={**patch, "orderRevision": revision})
         payload = response.json()
         if response.status_code >= 400 or payload.get("code") != 200:
+            if _quote_rejection(payload).get("errorCode") == "ORDER_REVISION_CONFLICT":
+                return {"error": payload.get("message") or "请核对最新订单并重新确认。",
+                        "errorCode": "ORDER_REVISION_CONFLICT", "requiresReapproval": True}
             return {"error": payload.get("message") or "更新失败，请核对原单。"}
         return payload["data"]
 
     if (len(details) != 1 or set(details[0]) - {"partId", "quantity", "unitPrice", "remark"}
             or type(details[0].get("partId")) is not int or type(details[0].get("quantity")) is not int):
         return {"error": "请使用新比价推荐的单项明细。", "requiresRequote": True}
-    request = {**patch, "orderId": order_id, "orderNumber": original["order_number"], "orderDetail": details}
-    claim = await repository.get_claim(decision_id, owner)
+    request = {**patch, "orderId": order_id, "orderDetail": details}
     if claim:
         key = "agent-update:" + decision_id
         sent = _dispatch_payload(events, key).get("orderRequest") or {}
-        if (claim["idempotency_key"] != key or {k: v for k, v in sent.items() if k != "quote"} != request):
+        business = {k: v for k, v in sent.items() if k not in {"quote", "orderRevision", "orderNumber"}}
+        if claim["idempotency_key"] != key or business != request:
             return {"error": "该决策已用于其他申请，不能改写。", "requiresRequote": True}
         if claim["claim_state"] == "SUCCEEDED":
             return {"id": claim["order_id"], "orderNumber": claim["order_number"], "replayed": True}
@@ -644,6 +661,7 @@ async def _amend_order(repository: DecisionRepository, client, identity: dict, a
         if claim["claim_state"] == "REJECTED":
             return {"error": "原申请已失效，请重新比价并审批。", "requiresRequote": True}
         return {"error": "改单结果待核对，请勿重复提交。"}
+    request.update(orderNumber=number, orderRevision=revision)
     authorization = await authorize_order_from_evidence(
         repository, owner_user_id=owner, decision_id=decision_id, policy_version=args["policy_version"],
         order_detail=details, original=original, thread_id=thread,
