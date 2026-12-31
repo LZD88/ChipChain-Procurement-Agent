@@ -13,7 +13,7 @@ python scripts/verify_contracts.py --agent . --erp ../ChipSupply-Procurement-Pla
 | 协议 | 提供方与调用方 | 关键行为 |
 |---|---|---|
 | `chat.sse` | 助手 API → 助手网页 | 发问与恢复都使用 POST。新会话先通知会话编号。工具增量按调用编号归属。审批中断后沿用会话恢复。错误与结束分开处理。 |
-| `orders.http` | ERP → 助手的 MCP 工具 | 3.0.0 要求候选响应携带 `orderQuoteVersion=3` 和物料、供应商各自的报价版本。首次建单和修改明细前在事务内复核报价，冲突返回 409。修改明细须使用新决策并遵守原预算。详见[采购验收](procurement-acceptance.md)。 |
+| `orders.http` | ERP → 助手审批服务和 MCP 工具 | 4.0.0 要求所有助手改单携带审批时的 `orderRevision`。候选报价仍使用 `orderQuoteVersion=3`。修改明细须重新比价并遵守原预算。冲突返回 409。详见[采购验收](procurement-acceptance.md)。 |
 | `evaluation.http` | 独立评测 API → 中心 | 评测写请求保留会话、来源校验头和幂等键。队列任务返回 202 和 runId。评测不可用时禁止把写入切回聊天。 |
 | `diagnostics.http` | 助手 API → 中心 | 1.1.0 增加 GET /api/diagnostics/business-value。分母为零时比率为空，已知费用分币种返回。诊断使用原登录态和 no-store。跨用户统计需要 diagnostics:view。 |
 | `sandbox.files` | 后端实验室的参考行为 → 助手沙箱适配器 | 同步参考方法对应助手的异步方法。绝对路径、无效相对路径、按输入顺序逐项返回，二进制与空文件保持原样。线上助手不调用实验室服务。 |
@@ -23,7 +23,8 @@ python scripts/verify_contracts.py --agent . --erp ../ChipSupply-Procurement-Pla
 - 评分策略仍为 `supplier-score-v2`。候选中的物料和供应商各自提供 `quoteRevision`，助手把它们保存为 `partQuoteRevision` 和 `supplierQuoteRevision`。关键字段更改后再恢复，版本仍有变化。旧决策可回放，缺少版本时需重新比价才能新写单。
 - `POST /api/orders/create` 写入建单决策和原预算。`PUT /api/orders/update/{id}` 替换明细时，报价带原建单的 `originalDecisionId` 和新比价的 `decisionId`。仅改备注、预计交期时沿用人工确认，不提交明细和报价。
 - 建单与明细变更分别使用 `agent-order:` 和 `agent-update:` 前缀。相同幂等键只能重试相同申请。丢失响应时调用 `GET /api/orders/idempotency/{key}`，状态为 `COMPLETED` 时找回原结果，`PROCESSING` 时等待核对。仅当状态为 `ABSENT` 且部署允许时才重发原请求。
-- ERP 需先完成 Flyway V4、V5，确保两张报价表的更新触发器生效，再用配套助手与 MCP 验收。联调期间暂停旧版本的订单写入，避免混用协议。
+- 生成审批卡前，助手 Web 服务验证订单归属，使用 `GET /api/orders/get/{id}` 查询当前单号和版本。写入只使用审批时保存的版本。订单号可能更改，改单回执按原订单 ID 核对。已成功的同一请求可重放，未执行的旧版申请需重新确认。
+- ERP 需先完成 Flyway V4 至 V6，确保报价和订单三个更新触发器生效。Web 与 MCP 的 `JAVA_API_BASE_URL`、`JAVA_API_USERNAME`、`JAVA_API_PASSWORD` 应指向同一 ERP 及服务账号。联调期间暂停旧版本写单。
 
 ## 变更规则
 

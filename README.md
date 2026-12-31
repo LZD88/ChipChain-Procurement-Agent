@@ -59,7 +59,7 @@
 
 [完整操作手册](docs/user-guide/README.md) · [采购助手](docs/user-guide/README.md#采购助手) · [ERP 采购协同平台](docs/user-guide/README.md#erp-采购协同平台) · [Agent 观测中心](docs/user-guide/README.md#agent-观测中心) · [评测中心](docs/user-guide/README.md#评测中心) · [后端实验项目](docs/user-guide/README.md#后端实验项目)
 
-[5 分钟答辩演示](docs/procurement-evidence-demo.md) · [改单操作图解](docs/user-guide/README.md#修改待审核订单) · [24 项固定采购验收](docs/procurement-acceptance.md) · [验收与压测报告](docs/evidence/procurement-freeze.md)
+[5 分钟答辩演示](docs/procurement-evidence-demo.md) · [改单操作图解](docs/user-guide/README.md#修改待审核订单) · [固定采购验收](docs/procurement-acceptance.md) · [验收与压测报告](docs/evidence/procurement-freeze.md)
 
 从发布版本复现比价、审批、入库和评测 Worker，见 [四仓 Release 联调复现](docs/reproduce-release.md)。
 
@@ -134,7 +134,7 @@ Web 和 CLI 使用同一份日志配置；`APP_ENV=production` 时同时追加�
 
 助手只修改本人通过助手创建的待审核订单。修改明细需重新比价和审批，金额不得超过建单时的原预算。
 只改订单备注或预计交期仍需人工确认，无需新比价。原预算无法核实时，助手拒绝修改明细。
-部署前请核对 [订单协议 3.0.0 与 ERP 迁移要求](docs/platform-contracts.md#订单写入与重试)。
+部署前请核对 [订单协议 4.0.0 与 ERP 迁移要求](docs/platform-contracts.md#订单写入与重试)。
 
 比价会在返回 `decisionId` 前写入 MySQL；存储失败时明确返回不可下单结果。旧版本产生的
 进程内临时 ID 不回填，也不能继续下单，必须重新执行 `procurement_compare`。ERP 调用发送后
