@@ -452,6 +452,34 @@ async def test_terms_changing_during_amendment_leave_the_existing_order_intact(s
         await update_part(ops)
 
 
+async def test_missing_amendment_record_keeps_original_order_and_never_resends(scenario, platform):
+    storage, db, ops, config, tools = scenario
+    original, _ = await compare(scenario)
+    _, order, _ = await submit(scenario, original)
+    revised, _ = await compare(scenario, quantity=120)
+    change = {"order_id": order["id"], **quoted_details(revised)}
+    before = await order_counts(db)
+    client = platform[3]
+
+    async def disconnect(request):
+        if request.method == "PUT":
+            raise httpx.ConnectError("ERP did not receive this change", request=request)
+
+    client.event_hooks["request"].append(disconnect)
+    try:
+        _, result, answer = await approve_action(scenario, "order_update", change)
+    finally:
+        client.event_hooks["request"].remove(disconnect)
+    assert result["errorCode"] == "AMENDMENT_RECORD_NOT_FOUND" and answer == result["error"]
+    assert result["reconciliationRequired"] and not result["retryAllowed"]
+    checked = parse_business_result(await tools["order_update"].ainvoke(change, config=config))
+    assert checked["errorCode"] == result["errorCode"] and await order_counts(db) == before
+    current = (await ops.get(f"/orders/get/{order['id']}")).json()["data"]
+    assert current["orderDetail"][0]["quantity"] == 100 and current["totalAmount"] == 1000
+    claim = await DecisionRepository(storage).get_claim(revised["decision_id"], "alice")
+    assert claim["claim_state"] == "RECONCILIATION_REQUIRED"
+
+
 async def test_lost_amendment_response_is_reconciled_as_an_update_not_a_new_order(scenario, platform):
     _, db, _, _, _ = scenario
     original, _ = await compare(scenario)

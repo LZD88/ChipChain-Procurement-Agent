@@ -491,6 +491,14 @@ async def reconcile_ambiguous_order(
             last_error = f"ERP 返回未知幂等状态: {status}"
             break
         if not retry_if_absent:
+            # ABSENT describes the idempotency key, not the purchase order.
+            if idempotency_key.startswith("agent-update:"):
+                return {
+                    "error": "ERP 暂未查到本次改单记录。请核对原单，先不要重复提交。",
+                    "errorCode": "AMENDMENT_RECORD_NOT_FOUND",
+                    "reconciliationRequired": True,
+                    "retryAllowed": False,
+                }
             return {
                 "error": "ERP 确认订单不存在，但当前策略不允许自动重试",
                 "reconciliationRequired": True,
